@@ -12,10 +12,12 @@ namespace VectorTilesApi.Tests;
 /// <summary>
 /// Clustering tests on known records (filtered by idlist) decoding the returned vector tile.
 ///
-/// Prerequisites: PG_CONNECTION environment variable (or a local .env file) must point
-/// to a reachable PostgreSQL instance with the ODH geo schema.
+/// Prerequisites: GEO_TEST_CONNECTION must point to a disposable local PostGIS container.
+/// The shared fixture creates an isolated database with recorded test features.
 /// </summary>
-public class ClusteringTests : IClassFixture<WebApplicationFactory<Program>>
+[Collection("PostGIS")]
+[Trait("Category", "Integration")]
+public class ClusteringTests
 {
     private readonly HttpClient _client;
 
@@ -41,7 +43,7 @@ public class ClusteringTests : IClassFixture<WebApplicationFactory<Program>>
         "smgpoib37a49c5b8d284e2cfa4e024a34f58da_reduced",
     ];
 
-    public ClusteringTests(WebApplicationFactory<Program> factory)
+    public ClusteringTests(PostgisApiFactory factory)
     {
         _client = factory.CreateClient();
     }

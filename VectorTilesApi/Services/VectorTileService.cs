@@ -35,8 +35,8 @@ public partial class VectorTileService : IVectorTileService
     {
         // Try to get full connection string first
         _connectionString = configuration != null && !String.IsNullOrEmpty(configuration["PG_CONNECTION"]) 
-        ? configuration["PG_CONNECTION"]! 
-        : "";
+        ? configuration["PG_CONNECTION"]!
+        : configuration?.GetConnectionString("PostgreSQL") ?? "";
         
         _logger = logger;        
         _logger.LogInformation("Database connection configured for host: {Host}", 
@@ -192,7 +192,7 @@ public partial class VectorTileService : IVectorTileService
     private static string GetQuery(        
         int zoomlevel, 
         string tableName, 
-        string type, 
+        string? type,
         string sourcequery, 
         string tagquery, 
         string idlistquery, 
@@ -252,7 +252,7 @@ public partial class VectorTileService : IVectorTileService
         string tagquery,
         string idlistquery,
         string additionalwhereclause,
-        string type
+        string? type
         )
     {
        string pointsCte = showpoints ? $@"
@@ -336,7 +336,7 @@ return $@"
     {pointsCte},
     {tracksCte}
 
-    SELECT ST_AsMVT(mvtgeom.*, '{type}', 4096, 'geom')
+    SELECT ST_AsMVT(mvtgeom.*, {(type == null ? "@mvt_layer" : $"'{type}'")}, 4096, 'geom')
     FROM (
         SELECT id, data::text, null AS count, false AS cluster, null::text AS members, 'track' AS geom_type, geom
         FROM mvtgeom_tracks
@@ -360,7 +360,7 @@ return $@"
         string tagquery,
         string idlistquery,
         string additionalwhereclause,
-        string type
+        string? type
     )
     {
         // At low zoom levels, cap how many points we scan per tile to avoid
@@ -413,7 +413,7 @@ return $@"
             WHERE ST_AsMVTGeom(c.geom, bounds.geom, 4096, 256, true) IS NOT NULL
         )
 
-        SELECT ST_AsMVT(mvtgeom.*, '{type}', 4096, 'geom')
+        SELECT ST_AsMVT(mvtgeom.*, {(type == null ? "@mvt_layer" : $"'{type}'")}, 4096, 'geom')
         FROM mvtgeom;";
     }
 

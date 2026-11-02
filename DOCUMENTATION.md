@@ -250,3 +250,84 @@ GET /api/tiles/odhactivitypoi/12/2178/1430.pbf
 6. The `tagfilter=hiking` filter adds `AND gen_tags @> ARRAY['hiking']`.
 7. Overlapping points are merged, the rest is clustered on a grid, and everything is encoded as MVT with `Detail.de.Title` included in the feature properties.
 8. The binary blob is returned to the map client.
+
+---
+
+## Generic layers
+
+Generic layers load geometry from an HTTP(S) GeoJSONSeq file into geo-api's own PostGIS database. Keys are opaque strings matching `[a-z0-9.-]+`, for example `sta-public-transport.gtfs-static`. geo-api does not read catalog tables or interpret dataset identifiers.
+
+### Endpoints
+
+| Method | URL | Description |
+|--------|-----|-------------|
+| `POST` | `/api/layers/{key}` | Start a background ingest; returns `202 Accepted`, a status object and a `Location` header |
+| `GET` | `/api/layers/{key}` | Read the latest ingest status; returns `404` for an unknown key |
+| `DELETE` | `/api/layers/{key}` | Cancel an ingest and remove the layer and all its features; returns `204`, including for an unknown key |
+| `GET` | `/api/tiles/layer/{key}/{z}/{x}/{y}.pbf` | Fetch a multi-layer MVT from the active version; returns `204` when empty or no version is active |
+
+`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, request bodies and tile parameters return `400`.
+
+### Ingest request
+
+```http
+POST /api/layers/sta-public-transport.gtfs-static
+Authorization: Bearer <GEO_INGEST_TOKEN>
+Content-Type: application/json
+
+{"source":"http://minio:9000/catalog-internal/features/gtfs.geojsonseq?signature=...","version":"snapshot-123"}
+```
+
+The source can be a presigned URL. The file contains one GeoJSON Feature per line in EPSG:4326; RFC 8142 record separators (`RS`, byte `0x1e`) are accepted but optional. Blank lines are ignored. Each feature requires a string or numeric `id`, a non-null geometry, and a non-empty `properties.layer` naming its MVT layer:
+
+```json
+{"type":"Feature","id":"stop-1","properties":{"layer":"stops","name":"Central","route_id":"R1"},"geometry":{"type":"Point","coordinates":[11.35,46.5]}}
+{"type":"Feature","id":"shape-1","properties":{"layer":"shapes","route_id":"R1"},"geometry":{"type":"LineString","coordinates":[[11.34,46.5],[11.36,46.5]]}}
+```
+
+All properties except `layer` are stored as JSONB. IDs must be unique within each MVT layer in a load. Duplicate IDs, malformed features, unparseable geometries and failed downloads fail the entire load. An empty file is a valid ready layer with zero features, null bounds and no MVT layers.
+
+Downloads are streamed and inserts are batched at 256 features or approximately 1 MiB of geometry/properties, whichever comes first. Memory use is bounded by the batch plus the largest feature. Response headers have a two-minute timeout; the full load, including body streaming, has a one-hour timeout.
+
+### Layer status and version swaps
+
+```json
+{
+  "key": "sta-public-transport.gtfs-static",
+  "version": "snapshot-123",
+  "status": "ready",
+  "featureCount": 2,
+  "bounds": [11.34, 46.5, 11.36, 46.5],
+  "layers": ["shapes", "stops"],
+  "error": null
+}
+```
+
+`status` is `loading`, `ready` or `failed`. `version` identifies the latest requested load. During a replacement load, `featureCount`, `bounds` and `layers` continue to describe the active version. A first load has zero features, null bounds and an empty layer list until publication. Errors appear in `error` when a load fails; the previous active version remains available as tiles.
+
+A successful load publishes its features and metadata atomically, deleting previous generations in the same transaction. Reloading the same version string also uses an independent internal generation. Concurrent requests for a key replace and cancel the earlier load; a superseded job cannot publish over the newer request or resurrect a deleted key. Run one geo-api ingest service instance per geo database. On restart, interrupted loads become `failed` and their unfinished features are removed; the active version remains available.
+
+### Layer tiles
+
+```http
+GET /api/tiles/layer/sta-public-transport.gtfs-static/14/8708/5795.pbf?operationmode=pointsandtracks&jsonselector=name,route_id
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `operationmode` | enum | `points` | `points`, `tracks` or `pointsandtracks`, using the same geometry pipeline as type-based tiles |
+| `enableclustering` | bool | `true` | Apply point clustering independently inside each MVT layer, including overlap merging at high zoom |
+| `displaytracksonzoomlevel` | int | `12` | Minimum zoom for lines/polygons in `pointsandtracks`; `tracks` renders them from zoom 0 |
+| `jsonselector` | string | — | Comma-separated property paths; supports dot and bracket notation, e.g. `name,Mapping['provider.example'].id` |
+
+Tile coordinates use zoom 0–22. `displaytracksonzoomlevel` also accepts 0–22. Points and multipoints are clustered; lines and polygons use the existing `ST_Simplify` zoom tolerances. A line/polygon does not create an additional point marker. Clustering is isolated per MVT layer, with the existing `count`, `cluster`, and `members` properties. Each feature has its original `id`; `data` contains the selected properties as JSON text, or its `name` (falling back to `Shortname`) without a selector.
+
+Generic selectors can select any property, using alphanumeric/underscore path segments and bracketed keys containing dots. The ODH-specific prefix allowlist continues to apply only to the existing type endpoints. Other type-specific filters (`source`, `tagfilter`, `active`, `publishedon`, `idlist`, dates) do not apply to generic layers.
+
+### Database and configuration
+
+Use `PG_CONNECTION` for geo-api's own database, or the standard .NET `ConnectionStrings__PostgreSQL` environment variable. `GEO_INGEST_TOKEN` configures the ingest bearer token. The database user needs permission to enable PostGIS and create tables/indexes on first startup.
+
+`VectorTilesApi/Migrations/001_layers.sql` is embedded in the service and applied at startup inside a transaction with an advisory lock. It is idempotent and creates `layer`, `layer_feature`, the version/layer/ID primary key and a GiST geometry index. There is no separate migration command. Startup requires a reachable database.
+
+The root `Dockerfile` (also available at `VectorTilesApi/Dockerfile` for existing build configurations) builds with the .NET 9 SDK and runs on the .NET 9 ASP.NET runtime as the runtime image's unprivileged user. It exposes port `8090` through `ASPNETCORE_URLS=http://+:8090`; deployments can override this environment variable.

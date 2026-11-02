@@ -27,6 +27,32 @@ public static class MvtReader
         return features;
     }
 
+    public static Dictionary<string, List<Dictionary<string, object?>>> ReadLayers(byte[] tile)
+    {
+        var layers = new Dictionary<string, List<Dictionary<string, object?>>>();
+        var reader = new ProtoReader(tile);
+        while (reader.Next(out var field, out var wireType))
+        {
+            if (field != 3)
+            {
+                reader.Skip(wireType);
+                continue;
+            }
+            var bytes = reader.ReadBytes();
+            var layerReader = new ProtoReader(bytes);
+            while (layerReader.Next(out var layerField, out var layerWire))
+            {
+                if (layerField == 1)
+                {
+                    layers.Add(layerReader.ReadString(), ReadLayer(bytes));
+                    break;
+                }
+                layerReader.Skip(layerWire);
+            }
+        }
+        return layers;
+    }
+
     private static List<Dictionary<string, object?>> ReadLayer(byte[] layer)
     {
         var keys = new List<string>();

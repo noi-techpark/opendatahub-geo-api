@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: NOI Techpark <digital@noi.bz.it>
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+using OpenDataHubVectorTileApi.Models;
+
+namespace OpenDataHubVectorTileApi.Services;
+
+public sealed class LayerStore : IDisposable
+{
+    private readonly NpgsqlDataSource _dataSource;
+
+    public LayerStore(IConfiguration configuration)
+    {
+        var connectionString = configuration["PG_CONNECTION"] ?? configuration.GetConnectionString("PostgreSQL")
+            ?? throw new InvalidOperationException("PG_CONNECTION or ConnectionStrings:PostgreSQL is required.");
+        _dataSource = NpgsqlDataSource.Create(connectionString);
+    }
+
+    public async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var migration = connection.CreateCommand();
+        migration.Transaction = transaction;
+        using var stream = typeof(LayerStore).Assembly.GetManifestResourceStream("OpenDataHubVectorTileApi.Migrations.001_layers.sql")!;
+        using var reader = new StreamReader(stream);
+        migration.CommandText = "SELECT pg_advisory_xact_lock(17304820);\n" + await reader.ReadToEndAsync(cancellationToken);
+        await migration.ExecuteNonQueryAsync(cancellationToken);
+        migration.CommandText = """
+            UPDATE layer SET status = 'failed', error = 'Ingest interrupted by service restart.' WHERE status = 'loading';
+            DELETE FROM layer_feature f USING layer l
+            WHERE f.key = l.key AND f.generation IS DISTINCT FROM l.active_id;
+            """;
+        await migration.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    public async Task<LayerStatus> BeginAsync(string key, string version, Guid requestId, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand("""
+            INSERT INTO layer (key, version, request_id, status) VALUES (@key, @version, @request, 'loading')
+            ON CONFLICT (key) DO UPDATE SET version = EXCLUDED.version, request_id = EXCLUDED.request_id,
+                status = 'loading', error = NULL
+            RETURNING key, version, status, feature_count, bounds, layers, error;
+            """);
+        command.Parameters.AddWithValue("key", key);
+        command.Parameters.AddWithValue("version", version);
+        command.Parameters.AddWithValue("request", requestId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return ReadStatus(reader);
+    }
+
+    public async Task<LayerStatus?> GetAsync(string key, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand("""
+            SELECT key, version, status, feature_count, bounds, layers, error FROM layer WHERE key = @key;
+            """);
+        command.Parameters.AddWithValue("key", key);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadStatus(reader) : null;
+    }
+
+    private static LayerStatus ReadStatus(NpgsqlDataReader reader) => new(reader.GetString(0), reader.GetString(1),
+        reader.GetString(2), reader.GetInt64(3), reader.IsDBNull(4) ? null : reader.GetFieldValue<double[]>(4),
+        reader.GetFieldValue<string[]>(5), reader.IsDBNull(6) ? null : reader.GetString(6));
+
+    public async Task<bool> AppendAsync(string key, string version, Guid requestId, List<LayerFeature> features,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // The row lock prevents a batch from writing behind a swap or DELETE.
+        await using var command = new NpgsqlCommand("SELECT key FROM layer WHERE key = @key AND request_id = @request FOR UPDATE", connection, transaction);
+        command.Parameters.AddWithValue("key", key);
+        command.Parameters.AddWithValue("request", requestId);
+        if (await command.ExecuteScalarAsync(cancellationToken) == null)
+            return false;
+
+        command.CommandText = """
+            INSERT INTO layer_feature (key, generation, version, layer, fid, geom, props)
+            SELECT @key, @request, @version, f.layer, f.fid,
+                ST_SetSRID(ST_GeomFromGeoJSON(f.geometry::text), 4326), f.props
+            FROM jsonb_to_recordset(@features) AS f(layer text, fid text, geometry jsonb, props jsonb);
+            """;
+        command.Parameters.AddWithValue("version", version);
+        command.Parameters.AddWithValue("features", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(features,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<bool> PublishAsync(string key, Guid requestId, CancellationToken cancellationToken)
+    {
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE layer SET active_id = @request, status = 'ready', error = NULL,
+                feature_count = stats.count, bounds = stats.bounds, layers = stats.layers
+            FROM (
+                SELECT count(*) AS count,
+                    CASE WHEN count(*) > 0 THEN ARRAY[ST_XMin(ST_Extent(geom)), ST_YMin(ST_Extent(geom)),
+                        ST_XMax(ST_Extent(geom)), ST_YMax(ST_Extent(geom))] END AS bounds,
+                    COALESCE(array_agg(DISTINCT layer ORDER BY layer), '{}'::text[]) AS layers
+                FROM layer_feature WHERE key = @key AND generation = @request
+            ) stats
+            WHERE key = @key AND request_id = @request;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("key", key);
+        command.Parameters.AddWithValue("request", requestId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+            return false;
+        command.CommandText = "DELETE FROM layer_feature WHERE key = @key AND generation <> @request";
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task FailAsync(string key, Guid requestId, string error, CancellationToken cancellationToken)
+    {
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE layer SET status = 'failed', error = @error WHERE key = @key AND request_id = @request;
+            DELETE FROM layer_feature WHERE key = @key AND generation = @request
+                AND generation IS DISTINCT FROM (SELECT active_id FROM layer WHERE key = @key);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("key", key);
+        command.Parameters.AddWithValue("request", requestId);
+        command.Parameters.AddWithValue("error", error);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    public async Task DeleteAsync(string key, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand("DELETE FROM layer WHERE key = @key");
+        command.Parameters.AddWithValue("key", key);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<byte[]> GetTileAsync(string key, int z, int x, int y, string? jsonselector,
+        AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, CancellationToken cancellationToken)
+    {
+        var innerQuery = VectorTileService.CreateLayerTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel)
+            .Replace("@mvt_layer", "names.name");
+        // One statement keeps the active generation and every MVT layer on the same MVCC snapshot.
+        await using var command = _dataSource.CreateCommand($"""
+            SELECT COALESCE(string_agg(tiles.tile, ''::bytea ORDER BY names.name), ''::bytea)
+            FROM layer l CROSS JOIN LATERAL unnest(l.layers) AS names(name)
+            CROSS JOIN LATERAL ({innerQuery}) AS tiles(tile)
+            WHERE l.key = @key AND l.active_id IS NOT NULL;
+            """);
+        var (xmin, ymin, xmax, ymax) = VectorTileService.LayerTileBounds(x, y, z);
+        command.Parameters.AddWithValue("key", key);
+        command.Parameters.AddWithValue("zoom", z);
+        command.Parameters.AddWithValue("xmin", xmin);
+        command.Parameters.AddWithValue("ymin", ymin);
+        command.Parameters.AddWithValue("xmax", xmax);
+        command.Parameters.AddWithValue("ymax", ymax);
+        return (byte[])(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    public void Dispose() => _dataSource.Dispose();
+}

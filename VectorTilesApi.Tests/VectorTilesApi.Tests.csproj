@@ -26,4 +26,8 @@
     <ProjectReference Include="..\VectorTilesApi\VectorTilesApi.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="TestData/*.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

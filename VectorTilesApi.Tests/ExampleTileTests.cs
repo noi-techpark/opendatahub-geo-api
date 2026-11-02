@@ -17,10 +17,12 @@ namespace VectorTilesApi.Tests;
 ///   204 No Content              — tile is valid but empty for this location
 /// Any 4xx or 5xx fails the test.
 ///
-/// Prerequisites: PG_CONNECTION environment variable (or a local .env file) must point
-/// to a reachable PostgreSQL instance with the ODH geo schema.
+/// Prerequisites: GEO_TEST_CONNECTION must point to a disposable local PostGIS container.
+/// The shared fixture creates an isolated database with recorded test features.
 /// </summary>
-public class ExampleTileTests : IClassFixture<WebApplicationFactory<Program>>
+[Collection("PostGIS")]
+[Trait("Category", "Integration")]
+public class ExampleTileTests
 {
     private readonly HttpClient _client;
 
@@ -29,7 +31,7 @@ public class ExampleTileTests : IClassFixture<WebApplicationFactory<Program>>
     private const int X = 544;
     private const int Y = 362;
 
-    public ExampleTileTests(WebApplicationFactory<Program> factory)
+    public ExampleTileTests(PostgisApiFactory factory)
     {
         _client = factory.CreateClient();
     }

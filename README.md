@@ -295,3 +295,37 @@ ST_SnapToGrid(
 ## License
 
 MIT
+## Generic layer ingest
+
+geo-api also loads arbitrary GeoJSONSeq files through `POST /api/layers/{key}` and serves them through `GET /api/tiles/layer/{key}/{z}/{x}/{y}.pbf`. Configure `GEO_INGEST_TOKEN` for authenticated ingest/delete requests and `PG_CONNECTION` (or `ConnectionStrings__PostgreSQL`) for geo-api's own PostGIS database. The embedded, idempotent layer migration runs at startup; the database must be reachable. Run one ingest service instance per geo database.
+
+Build the service from the repository root:
+
+```bash
+docker build -t odh-geo-api:layers .
+```
+
+The image listens on port 8090 by default. See [Generic layers](DOCUMENTATION.md#generic-layers) for the ingest format, atomic version swaps, status responses and multi-layer tile parameters.
+
+### Tests in Docker
+
+Unit tests need no network or database:
+
+```bash
+docker run --rm -v "$PWD":/src -w /src mcr.microsoft.com/dotnet/sdk:9.0 \
+  dotnet test --filter 'Category!=Integration'
+```
+
+To run the whole suite against a temporary PostGIS container with a random host port:
+
+```bash
+geo_test_container=$(docker run -d --rm -e POSTGRES_PASSWORD=geo-test -p 127.0.0.1::5432 postgis/postgis:16-3.5-alpine)
+trap 'docker stop "$geo_test_container" >/dev/null' EXIT
+until docker exec "$geo_test_container" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+geo_test_port=$(docker port "$geo_test_container" 5432/tcp | cut -d: -f2)
+docker run --rm --network host \
+  -e GEO_TEST_CONNECTION="Host=127.0.0.1;Port=$geo_test_port;Database=postgres;Username=postgres;Password=geo-test" \
+  -v "$PWD":/src -w /src mcr.microsoft.com/dotnet/sdk:9.0 dotnet test
+```
+
+The integration fixture creates and drops its own database, seeds deterministic legacy ODH features and supplies GeoJSONSeq through an in-process HTTP handler. Tests never call real source endpoints. `--network host` above assumes Linux.

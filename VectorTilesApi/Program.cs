@@ -41,6 +41,14 @@ builder.Services.AddResponseCompression();
 
 // Register the VectorTileService
 builder.Services.AddScoped<IVectorTileService, VectorTileService>();
+builder.Services.AddSingleton<LayerStore>();
+builder.Services.AddSingleton<LayerIngestService>();
+builder.Services.AddHostedService(services => services.GetRequiredService<LayerIngestService>());
+builder.Services.AddHttpClient("layer-ingest", client =>
+{
+    client.Timeout = TimeSpan.FromMinutes(2);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("odh-geo-api/1.0");
+}).RemoveAllLoggers();
 
 // Add CORS if needed for web clients
 builder.Services.AddCors(options =>
