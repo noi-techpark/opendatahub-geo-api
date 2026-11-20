@@ -204,7 +204,8 @@ public partial class VectorTileService : IVectorTileService
         bool clusterpoints, 
         bool showpoints,
         bool showtracks,
-        int showtracksatzoomlevel)
+        int showtracksatzoomlevel,
+        bool withKey = false)
     {   
         if(showpoints && !showtracks)
             return CreateQueryRawSQLPointsOnly(
@@ -217,7 +218,8 @@ public partial class VectorTileService : IVectorTileService
                 tagquery,
                 idlistquery,
                 additionalwhereclause,
-                type
+                type,
+                withKey
             );
 
         return CreateQueryRawSQLBasedOnParameters(
@@ -234,7 +236,8 @@ public partial class VectorTileService : IVectorTileService
             tagquery,
             idlistquery,
             additionalwhereclause,
-            type
+            type,
+            withKey
             );      
     }
 
@@ -252,13 +255,16 @@ public partial class VectorTileService : IVectorTileService
         string tagquery,
         string idlistquery,
         string additionalwhereclause,
-        string? type
+        string? type,
+        bool withKey
         )
     {
+       string Key(string column) => withKey ? column : "";
+
        string pointsCte = showpoints ? $@"
     points AS (
         SELECT
-            id,
+            id,{Key(" key,")}
             {jsonselectorquery},
             {geometrycentercolumn} AS geom,
             ST_XMax(bounds.geom) - ST_XMin(bounds.geom) AS tile_width
@@ -274,7 +280,7 @@ public partial class VectorTileService : IVectorTileService
         END
     ),
 
-    {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster)},
+    {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey)},
 
     mvtgeom_points AS (
         SELECT
@@ -282,19 +288,19 @@ public partial class VectorTileService : IVectorTileService
             c.data,
             c.count,
             (c.count > 1) AS cluster,
-            c.members,
+            c.members,{Key(" c.key,")}
             ST_AsMVTGeom(c.geom, bounds.geom, 4096, 256, true) AS geom
         FROM clustered c, bounds
-    )" : @"
+    )" : $@"
     mvtgeom_points AS (
-        SELECT null::text AS id, null::text AS data, null::int AS count, false AS cluster, null::text AS members, null::geometry AS geom
+        SELECT null::text AS id, null::text AS data, null::int AS count, false AS cluster, null::text AS members,{Key(" null::text AS key,")} null::geometry AS geom
         WHERE false
     )";
 
 string tracksCte = showtracks ? $@"
     tracks AS (
         SELECT
-            id,
+            id,{Key(" key,")}
             {jsonselectorquery},
             ST_Simplify(
                 {geometrycolumn},
@@ -317,13 +323,13 @@ string tracksCte = showtracks ? $@"
     mvtgeom_tracks AS (
         SELECT
             t.id,
-            t.data,
+            t.data,{Key(" t.key,")}
             ST_AsMVTGeom(t.geom, bounds.geom, 4096, 256, true) AS geom
         FROM tracks t, bounds
         WHERE t.geom IS NOT NULL
-    )" : @"
+    )" : $@"
     mvtgeom_tracks AS (
-        SELECT null::text AS id, null::text AS data, null::geometry AS geom
+        SELECT null::text AS id, null::text AS data,{Key(" null::text AS key,")} null::geometry AS geom
         WHERE false
     )";
 
@@ -338,13 +344,13 @@ return $@"
 
     SELECT ST_AsMVT(mvtgeom.*, {(type == null ? "@mvt_layer" : $"'{type}'")}, 4096, 'geom')
     FROM (
-        SELECT id, data::text, null AS count, false AS cluster, null::text AS members, 'track' AS geom_type, geom
+        SELECT id, data::text, null AS count, false AS cluster, null::text AS members, 'track' AS geom_type, {Key("key, ")}geom
         FROM mvtgeom_tracks
         WHERE geom IS NOT NULL
 
         UNION ALL
 
-         SELECT id, data::text, count, cluster, members, 'point' AS geom_type, geom
+         SELECT id, data::text, count, cluster, members, 'point' AS geom_type, {Key("key, ")}geom
         FROM mvtgeom_points
         WHERE geom IS NOT NULL        
     ) mvtgeom;";
@@ -360,9 +366,12 @@ return $@"
         string tagquery,
         string idlistquery,
         string additionalwhereclause,
-        string? type
+        string? type,
+        bool withKey
     )
     {
+        string Key(string column) => withKey ? column : "";
+
         // At low zoom levels, cap how many points we scan per tile to avoid
         // hammering 300k rows. The grid clustering will reduce them anyway,
         // so fetching more than this adds no visual value.
@@ -379,7 +388,7 @@ return $@"
         -- to avoid full-table scans at low zoom on large datasets
         points AS (
             SELECT
-                id,
+                id,{Key(" key,")}
                 {jsonselectorquery},
                 {geometrycentercolumn} AS geom,
                 ST_XMax(bounds.geom) - ST_XMin(bounds.geom) AS tile_width
@@ -395,7 +404,7 @@ return $@"
             END
         ),
 
-        {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster)},
+        {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey)},
 
         mvtgeom AS (
             SELECT
@@ -403,7 +412,7 @@ return $@"
                 c.data::text,
                 c.count,
                 (c.count > 1) AS cluster,
-                c.members,
+                c.members,{Key(" c.key,")}
                 ST_AsMVTGeom(
                     c.geom,
                     bounds.geom,
@@ -430,13 +439,15 @@ return $@"
     /// 2. up to zoom 16 merge the resulting groups on a grid whose cell size shrinks with the zoom.
     /// Without clustering every point is returned on its own.
     /// </summary>
-    private static string CreatePointClusterCtes(bool clusterpoints, string jsonselectorquerycluster)
+    private static string CreatePointClusterCtes(bool clusterpoints, string jsonselectorquerycluster, bool withKey)
     {
+        string Key(string column) => withKey ? column : "";
+
         if (!clusterpoints)
         {
-            return @"
+            return $@"
     clustered AS (
-        SELECT id, data, 1::bigint AS count, null::text AS members, geom
+        SELECT id, data, 1::bigint AS count, null::text AS members, {Key("key, ")}geom
         FROM points
     )";
         }
@@ -487,9 +498,10 @@ return $@"
             END AS data,
             COUNT(*) AS count,
             CASE WHEN COUNT(*) BETWEEN 2 AND {MaxClusterMembers}
-                THEN jsonb_agg(jsonb_build_object('id', id, 'data', data) ORDER BY id)::text
+                THEN jsonb_agg(jsonb_build_object('id', id, {Key("'key', key, ")}'data', data) ORDER BY id{Key(", key")})::text
                 ELSE NULL
-            END AS members,
+            END AS members,{Key(@"
+            string_agg(DISTINCT key, ',' ORDER BY key) AS key,")}
             ST_Centroid(ST_Collect(geom)) AS geom
         FROM grid
         GROUP BY gridcell

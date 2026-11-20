@@ -15,7 +15,39 @@ public partial class VectorTileService
         selector.Split(',').All(path => LayerSelectorRegex().IsMatch(path.Trim()));
 
     public static string CreateLayerTileQuery(string? jsonselector, AllowedOperationMode operationMode,
-        bool cluster, int displayTracksOnZoomLevel)
+        bool cluster, int displayTracksOnZoomLevel) =>
+        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, false, """
+            WITH layer_source AS (
+                SELECT f.fid AS id, f.props AS data, f.geom,
+                    CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom
+                FROM layer_feature f
+                WHERE f.key = l.key AND f.generation = l.active_id AND f.layer = names.name
+                    AND ST_Intersects(f.geom,
+                        ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326))
+            ), bounds AS (
+            """);
+
+    /// <summary>
+    /// Builds the per-MVT-layer query over the active generations of every key in <c>@keys</c>, so features of
+    /// all keys share one MVT layer and cluster together; each feature carries its <c>key</c>.
+    /// </summary>
+    public static string CreateLayersTileQuery(AllowedOperationMode operationMode, bool cluster,
+        int displayTracksOnZoomLevel) =>
+        CreateLayerQuery(null, operationMode, cluster, displayTracksOnZoomLevel, true, """
+            WITH layer_source AS (
+                SELECT f.fid AS id, f.props AS data, f.geom,
+                    CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom,
+                    f.key
+                FROM layer l
+                JOIN layer_feature f ON f.key = l.key AND f.generation = l.active_id
+                WHERE l.key = ANY(@keys) AND f.layer = names.name
+                    AND ST_Intersects(f.geom,
+                        ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326))
+            ), bounds AS (
+            """);
+
+    private static string CreateLayerQuery(string? jsonselector, AllowedOperationMode operationMode,
+        bool cluster, int displayTracksOnZoomLevel, bool withKey, string layerSource)
     {
         if (!IsValidLayerSelector(jsonselector))
             throw new ArgumentException("Invalid jsonselector.", nameof(jsonselector));
@@ -27,17 +59,8 @@ public partial class VectorTileService
             ? ("COALESCE(data->>'name', data->>'Shortname') AS data", "MIN(data)")
             : CreateJsonBSelector("layer", jsonselector);
         var query = GetQuery(0, "layer_source", null, "", "", "", selector, clusterSelector,
-            "layer_source.geom", "point_geom", "", clusterPoints, showPoints, showTracks, threshold);
-        return query.Replace("WITH bounds AS (", """
-            WITH layer_source AS (
-                SELECT f.fid AS id, f.props AS data, f.geom,
-                    CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom
-                FROM layer_feature f
-                WHERE f.key = l.key AND f.generation = l.active_id AND f.layer = names.name
-                    AND ST_Intersects(f.geom,
-                        ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326))
-            ), bounds AS (
-            """).Trim().TrimEnd(';');
+            "layer_source.geom", "point_geom", "", clusterPoints, showPoints, showTracks, threshold, withKey);
+        return query.Replace("WITH bounds AS (", layerSource).Trim().TrimEnd(';');
     }
 
     public static (double xmin, double ymin, double xmax, double ymax) LayerTileBounds(int x, int y, int z) => TileToBounds(x, y, z);

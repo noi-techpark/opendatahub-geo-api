@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
 using Xunit;
 
@@ -44,5 +45,48 @@ public class LayerTileQueryTests
         }
         else
             Assert.Throws<ArgumentException>(() => VectorTileService.CreateLayerTileQuery(selector, AllowedOperationMode.points, false, 12));
+    }
+
+    [Theory]
+    [InlineData(AllowedOperationMode.points, true)]
+    [InlineData(AllowedOperationMode.points, false)]
+    [InlineData(AllowedOperationMode.tracks, true)]
+    [InlineData(AllowedOperationMode.pointsandtracks, true)]
+    [InlineData(AllowedOperationMode.pointsandtracks, false)]
+    public void MergedQueryReadsEveryKeyAndCarriesTheKey(AllowedOperationMode mode, bool cluster)
+    {
+        var query = VectorTileService.CreateLayersTileQuery(mode, cluster, 12);
+        Assert.Contains("l.key = ANY(@keys)", query);
+        Assert.Contains("f.generation = l.active_id", query);
+        Assert.Contains("f.layer = names.name", query);
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("string_agg(DISTINCT key, ',' ORDER BY key) AS key"));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("'key', key"));
+        Assert.Contains(" key,", query);
+
+        var single = VectorTileService.CreateLayerTileQuery(null, mode, cluster, 12);
+        Assert.DoesNotContain("@keys", single);
+        Assert.DoesNotContain(" key,", single);
+    }
+
+    [Theory]
+    [InlineData("a", new[] { "a" })]
+    [InlineData("sta-public-transport.gtfs-static,b.c,a", new[] { "sta-public-transport.gtfs-static", "b.c", "a" })]
+    [InlineData("a,b,a", new[] { "a", "b" })]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("a,,b", null)]
+    [InlineData(",a", null)]
+    [InlineData("a,", null)]
+    [InlineData("A", null)]
+    [InlineData("a b", null)]
+    [InlineData("a;b", null)]
+    public void KeyListsAreValidatedAndDeduplicated(string? keys, string[]? expected) =>
+        Assert.Equal(expected, LayerKey.ParseList(keys));
+
+    [Fact]
+    public void KeyListsHoldAtMostAHundredKeys()
+    {
+        Assert.Equal(100, LayerKey.ParseList(string.Join(",", Enumerable.Range(0, 100).Select(i => $"k{i}")))!.Length);
+        Assert.Null(LayerKey.ParseList(string.Join(",", Enumerable.Range(0, 101).Select(i => $"k{i}"))));
     }
 }

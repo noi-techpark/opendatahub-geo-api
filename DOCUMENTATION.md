@@ -265,6 +265,7 @@ Generic layers load geometry from a GeoJSONSeq request body into geo-api's own P
 | `GET` | `/api/layers/{key}` | Read the latest ingest status; returns `404` for an unknown key |
 | `DELETE` | `/api/layers/{key}` | Cancel an ingest and remove the layer and all its features; returns `204`, including for an unknown key |
 | `GET` | `/api/tiles/layer/{key}/{z}/{x}/{y}.pbf` | Fetch a multi-layer MVT from the active version; returns `204` when empty or no version is active |
+| `GET` | `/api/tiles/layers/{z}/{x}/{y}.pbf?keys={key},{key}` | Fetch one MVT merging the active versions of up to 100 keys; returns `204` when no key has features in the tile |
 
 `POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, a missing or invalid `version`, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
 
@@ -334,6 +335,28 @@ GET /api/tiles/layer/sta-public-transport.gtfs-static/14/8708/5795.pbf?operation
 Tile coordinates use zoom 0–22. `displaytracksonzoomlevel` also accepts 0–22. Points and multipoints are clustered; lines and polygons use the existing `ST_Simplify` zoom tolerances. A line/polygon does not create an additional point marker. Clustering is isolated per MVT layer, with the existing `count`, `cluster`, and `members` properties. Each feature has its original `id`; `data` contains the selected properties as JSON text, or its `name` (falling back to `Shortname`) without a selector.
 
 Generic selectors can select any property, using alphanumeric/underscore path segments and bracketed keys containing dots. The ODH-specific prefix allowlist continues to apply only to the existing type endpoints. Other type-specific filters (`source`, `tagfilter`, `active`, `publishedon`, `idlist`, dates) do not apply to generic layers.
+
+### Merged layer tiles
+
+```http
+GET /api/tiles/layers/14/8708/5795.pbf?keys=sta-public-transport.gtfs-static,sta-public-transport.netex&operationmode=pointsandtracks
+```
+
+One tile over several keys, for a client that shows the layers of several keys as one map source. The endpoint is stateless: nothing is registered, and every request reads the active version of each key in one SQL statement, so all keys are seen in the same database snapshot.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `keys` | string | — | Required. 1 to 100 comma-separated keys matching `[a-z0-9.-]+`, without blanks or empty entries; duplicates are ignored |
+| `operationmode` | enum | `points` | As for single-key layer tiles |
+| `enableclustering` | bool | `true` | As for single-key layer tiles; clusters span all keys of an MVT layer |
+| `displaytracksonzoomlevel` | int | `12` | As for single-key layer tiles |
+
+- Features of every key are merged per layer name: the tile holds exactly one MVT layer per distinct name (MVT forbids repeated names), so points of different keys cluster together.
+- Every feature carries the properties of the single-key endpoint plus `key`, its layer key. A cluster's `key` is the sorted, comma-separated list of the distinct keys of its members (a single key when they all share one); each entry of its `members` (clusters of up to 10 points) is `{"id", "key", "data"}`. IDs are unique only within a key, so `id` together with `key` identifies a feature.
+- Unknown keys, keys whose first load is still running or failed, and keys without features in the tile are skipped; a layer still loading a replacement serves its active version. When no key contributes a feature the response is `204`.
+- `jsonselector` is not supported; `data` is the feature's `name` (falling back to `Shortname`).
+- The per-tile point limits of the shared pipeline (5,000 below zoom 8, 10,000 below zoom 12) apply to each merged MVT layer, not to each key.
+- Tile coordinates use zoom 0–24. Invalid keys or tile parameters return `400` as `application/problem+json`. Tiles are served as `application/vnd.mapbox-vector-tile`.
 
 ### Database and configuration
 

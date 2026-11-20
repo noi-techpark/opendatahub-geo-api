@@ -14,5 +14,20 @@ public static partial class LayerKey
     [GeneratedRegex(@"\A[a-z0-9.-]+\z")]
     private static partial Regex KeyRegex();
 
+    public const int MaxListLength = 100;
+
+    public const string ListPattern = "^[a-z0-9.-]+(,[a-z0-9.-]+)*$";
+
     public static bool IsValid(string? key) => key != null && KeyRegex().IsMatch(key);
+
+    /// <summary>Parses a comma-separated key list of at most <see cref="MaxListLength"/> keys; duplicates collapse.</summary>
+    public static string[]? ParseList(string? keys)
+    {
+        if (string.IsNullOrEmpty(keys))
+            return null;
+        var parsed = keys.Split(',');
+        if (parsed.Length > MaxListLength || !parsed.All(IsValid))
+            return null;
+        return parsed.Distinct().ToArray();
+    }
 }

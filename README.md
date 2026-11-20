@@ -297,7 +297,7 @@ ST_SnapToGrid(
 MIT
 ## Generic layer ingest
 
-geo-api also loads arbitrary GeoJSONSeq, streamed as the body of `POST /api/layers/{key}?version={version}` (`Content-Type: application/geo+json-seq`), and serves them through `GET /api/tiles/layer/{key}/{z}/{x}/{y}.pbf`. Configure `GEO_INGEST_TOKEN` for authenticated ingest/delete requests and `PG_CONNECTION` (or `ConnectionStrings__PostgreSQL`) for geo-api's own PostGIS database. Ingest bodies are spooled to `GEO_INGEST_SPOOL_DIR` (default `<temp>/geo-api-ingest`) and limited by `GEO_INGEST_MAX_BODY_BYTES` (default 2 GiB). The embedded, idempotent layer migration runs at startup; the database must be reachable. Run one ingest service instance per geo database.
+geo-api also loads arbitrary GeoJSONSeq, streamed as the body of `POST /api/layers/{key}?version={version}` (`Content-Type: application/geo+json-seq`), and serves them through `GET /api/tiles/layer/{key}/{z}/{x}/{y}.pbf`, or several keys merged into one tile through `GET /api/tiles/layers/{z}/{x}/{y}.pbf?keys={key},{key}`. Configure `GEO_INGEST_TOKEN` for authenticated ingest/delete requests and `PG_CONNECTION` (or `ConnectionStrings__PostgreSQL`) for geo-api's own PostGIS database. Ingest bodies are spooled to `GEO_INGEST_SPOOL_DIR` (default `<temp>/geo-api-ingest`) and limited by `GEO_INGEST_MAX_BODY_BYTES` (default 2 GiB). The embedded, idempotent layer migration runs at startup; the database must be reachable. Run one ingest service instance per geo database.
 
 Build the service from the repository root:
 
@@ -305,7 +305,7 @@ Build the service from the repository root:
 docker build -t odh-geo-api:layers .
 ```
 
-The image listens on port 8090 by default. See [Generic layers](DOCUMENTATION.md#generic-layers) for the ingest format, atomic version swaps, status responses and multi-layer tile parameters.
+The image listens on port 8090 by default. See [Generic layers](DOCUMENTATION.md#generic-layers) for the ingest format, atomic version swaps, status responses, multi-layer tile parameters and merged tiles.
 
 ### Tests in Docker
 

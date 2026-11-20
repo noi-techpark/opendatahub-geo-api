@@ -166,5 +166,30 @@ public sealed class LayerStore : IDisposable
         return (byte[])(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
+    public async Task<byte[]> GetMergedTileAsync(IReadOnlyCollection<string> keys, int z, int x, int y,
+        AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, CancellationToken cancellationToken)
+    {
+        var innerQuery = VectorTileService.CreateLayersTileQuery(operationMode, cluster, displayTracksOnZoomLevel)
+            .Replace("@mvt_layer", "names.name");
+        // One statement reads every key's active generation on the same MVCC snapshot. Layer names are
+        // deduplicated across keys because an MVT tile must not repeat a layer name.
+        await using var command = _dataSource.CreateCommand($"""
+            SELECT COALESCE(string_agg(tiles.tile, ''::bytea ORDER BY names.name), ''::bytea)
+            FROM (
+                SELECT DISTINCT unnest(layers) AS name FROM layer
+                WHERE key = ANY(@keys) AND active_id IS NOT NULL
+            ) AS names
+            CROSS JOIN LATERAL ({innerQuery}) AS tiles(tile);
+            """);
+        var (xmin, ymin, xmax, ymax) = VectorTileService.LayerTileBounds(x, y, z);
+        command.Parameters.AddWithValue("keys", keys.ToArray());
+        command.Parameters.AddWithValue("zoom", z);
+        command.Parameters.AddWithValue("xmin", xmin);
+        command.Parameters.AddWithValue("ymin", ymin);
+        command.Parameters.AddWithValue("xmax", xmax);
+        command.Parameters.AddWithValue("ymax", ymax);
+        return (byte[])(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     public void Dispose() => _dataSource.Dispose();
 }
