@@ -55,7 +55,7 @@ public class LayerTileQueryTests
     [InlineData(AllowedOperationMode.pointsandtracks, false)]
     public void MergedQueryReadsEveryKeyAndCarriesTheKey(AllowedOperationMode mode, bool cluster)
     {
-        var query = VectorTileService.CreateLayersTileQuery(mode, cluster, 12);
+        var query = VectorTileService.CreateLayersTileQuery(null, mode, cluster, 12);
         Assert.Contains("l.key = ANY(@keys)", query);
         Assert.Contains("f.generation = l.active_id", query);
         Assert.Contains("f.layer = names.name", query);
@@ -88,5 +88,15 @@ public class LayerTileQueryTests
     {
         Assert.Equal(100, LayerKey.ParseList(string.Join(",", Enumerable.Range(0, 100).Select(i => $"k{i}")))!.Length);
         Assert.Null(LayerKey.ParseList(string.Join(",", Enumerable.Range(0, 101).Select(i => $"k{i}"))));
+    }
+
+    [Fact]
+    public void MergedQueryAppliesTheSelectorToFeaturesAndMembers()
+    {
+        var query = VectorTileService.CreateLayersTileQuery("route_id,nested.value", AllowedOperationMode.points, true, 12);
+        Assert.Contains("jsonb_build_object('route_id', data->'route_id', 'nested.value', data->'nested'->'value')", query);
+        Assert.Contains("jsonb_agg(data)->0", query);
+        Assert.Throws<ArgumentException>(() =>
+            VectorTileService.CreateLayersTileQuery("name'--", AllowedOperationMode.points, true, 12));
     }
 }

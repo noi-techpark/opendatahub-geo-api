@@ -166,10 +166,10 @@ public sealed class LayerStore : IDisposable
         return (byte[])(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    public async Task<byte[]> GetMergedTileAsync(IReadOnlyCollection<string> keys, int z, int x, int y,
+    public async Task<byte[]> GetMergedTileAsync(IReadOnlyCollection<string> keys, int z, int x, int y, string? jsonselector,
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, CancellationToken cancellationToken)
     {
-        var innerQuery = VectorTileService.CreateLayersTileQuery(operationMode, cluster, displayTracksOnZoomLevel)
+        var innerQuery = VectorTileService.CreateLayersTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel)
             .Replace("@mvt_layer", "names.name");
         // One statement reads every key's active generation on the same MVCC snapshot. Layer names are
         // deduplicated across keys because an MVT tile must not repeat a layer name.

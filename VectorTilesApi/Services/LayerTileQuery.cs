@@ -31,9 +31,9 @@ public partial class VectorTileService
     /// Builds the per-MVT-layer query over the active generations of every key in <c>@keys</c>, so features of
     /// all keys share one MVT layer and cluster together; each feature carries its <c>key</c>.
     /// </summary>
-    public static string CreateLayersTileQuery(AllowedOperationMode operationMode, bool cluster,
+    public static string CreateLayersTileQuery(string? jsonselector, AllowedOperationMode operationMode, bool cluster,
         int displayTracksOnZoomLevel) =>
-        CreateLayerQuery(null, operationMode, cluster, displayTracksOnZoomLevel, true, """
+        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, true, """
             WITH layer_source AS (
                 SELECT f.fid AS id, f.props AS data, f.geom,
                     CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom,

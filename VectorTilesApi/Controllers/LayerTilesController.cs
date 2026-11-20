@@ -43,7 +43,8 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
     [EndpointDescription("Stateless union of the active versions of the given keys. Features of every key are " +
         "merged into one MVT layer per layer name, so points cluster across keys; each feature carries its layer key " +
         "in the `key` property, a cluster the comma-separated sorted keys of its members. Unknown or not yet loaded " +
-        "keys are skipped; 204 when no key has features in the tile.")]
+        "keys are skipped; 204 when no key has features in the tile. jsonselector selects the `data` of every key's " +
+        "features and cluster members, as on the single-key endpoint.")]
     [ProducesResponseType<byte[]>(StatusCodes.Status200OK, MvtMediaType)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
@@ -51,7 +52,7 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
     public async Task<IActionResult> GetMerged(
         [Required, RegularExpression(LayerKey.ListPattern)] string keys,
         [Range(0, MaxMergedZoom)] int z, [Range(0, int.MaxValue)] int x, [Range(0, int.MaxValue)] int y,
-        AllowedOperationMode operationmode = AllowedOperationMode.points, bool enableclustering = true,
+        string? jsonselector = null, AllowedOperationMode operationmode = AllowedOperationMode.points, bool enableclustering = true,
         [Range(0, 22)] int displaytracksonzoomlevel = 12, CancellationToken cancellationToken = default)
     {
         var parsed = LayerKey.ParseList(keys);
@@ -59,12 +60,13 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
             return Problem(statusCode: StatusCodes.Status400BadRequest,
                 detail: $"keys must be 1 to {LayerKey.MaxListLength} comma-separated keys matching [a-z0-9.-]+.");
         if (z is < 0 or > MaxMergedZoom || x < 0 || y < 0 || x >= (1 << z) || y >= (1 << z) ||
-            !Enum.IsDefined(operationmode) || displaytracksonzoomlevel is < 0 or > 22)
+            !Enum.IsDefined(operationmode) || displaytracksonzoomlevel is < 0 or > 22 ||
+            !VectorTileService.IsValidLayerSelector(jsonselector))
             return Problem(statusCode: StatusCodes.Status400BadRequest,
-                detail: "Invalid tile coordinates, operationmode or displaytracksonzoomlevel.");
+                detail: "Invalid tile coordinates, operationmode, displaytracksonzoomlevel or jsonselector.");
         try
         {
-            var tile = await store.GetMergedTileAsync(parsed, z, x, y, operationmode,
+            var tile = await store.GetMergedTileAsync(parsed, z, x, y, jsonselector, operationmode,
                 enableclustering, displaytracksonzoomlevel, cancellationToken);
             return tile.Length == 0 ? NoContent() : File(tile, MvtMediaType);
         }

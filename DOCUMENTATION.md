@@ -350,11 +350,12 @@ One tile over several keys, for a client that shows the layers of several keys a
 | `operationmode` | enum | `points` | As for single-key layer tiles |
 | `enableclustering` | bool | `true` | As for single-key layer tiles; clusters span all keys of an MVT layer |
 | `displaytracksonzoomlevel` | int | `12` | As for single-key layer tiles |
+| `jsonselector` | string | — | As for single-key layer tiles, applied to the features of every key and to cluster `members` |
 
 - Features of every key are merged per layer name: the tile holds exactly one MVT layer per distinct name (MVT forbids repeated names), so points of different keys cluster together.
 - Every feature carries the properties of the single-key endpoint plus `key`, its layer key. A cluster's `key` is the sorted, comma-separated list of the distinct keys of its members (a single key when they all share one); each entry of its `members` (clusters of up to 10 points) is `{"id", "key", "data"}`. IDs are unique only within a key, so `id` together with `key` identifies a feature.
 - Unknown keys, keys whose first load is still running or failed, and keys without features in the tile are skipped; a layer still loading a replacement serves its active version. When no key contributes a feature the response is `204`.
-- `jsonselector` is not supported; `data` is the feature's `name` (falling back to `Shortname`).
+- `data` holds the properties selected by `jsonselector` as JSON text, or the feature's `name` (falling back to `Shortname`) without a selector. An invalid selector returns `400`.
 - The per-tile point limits of the shared pipeline (5,000 below zoom 8, 10,000 below zoom 12) apply to each merged MVT layer, not to each key.
 - Tile coordinates use zoom 0–24. Invalid keys or tile parameters return `400` as `application/problem+json`. Tiles are served as `application/vnd.mapbox-vector-tile`.
 

@@ -24,7 +24,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
 
     private static string Point(string id, string layer, double lon = 11.35, double lat = 46.5) => JsonSerializer.Serialize(new
     {
-        type = "Feature", id, properties = new { layer, name = id },
+        type = "Feature", id, properties = new { layer, name = id, route_id = "R-" + id, nested = new { value = id.Length } },
         geometry = new { type = "Point", coordinates = new[] { lon, lat } }
     });
 
@@ -110,6 +110,28 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
     }
 
     [Fact]
+    public async Task SelectorAppliesToTheFeaturesAndClusterMembersOfEveryKey()
+    {
+        var first = Key();
+        var second = Key();
+        await LoadAsync(first, Point("a1", "stops"));
+        await LoadAsync(second, Point("bb2", "stops", 11.3501));
+        const string selector = "&jsonselector=route_id,nested.value";
+
+        var features = (await MergedAsync($"{first},{second}", query: selector + "&enableclustering=false"))["stops"]
+            .ToDictionary(f => (string)f["key"]!, f => JsonDocument.Parse((string)f["data"]!).RootElement);
+        Assert.Equal("R-a1", features[first].GetProperty("route_id").GetString());
+        Assert.Equal(2, features[first].GetProperty("nested.value").GetInt32());
+        Assert.Equal("R-bb2", features[second].GetProperty("route_id").GetString());
+        Assert.Equal(3, features[second].GetProperty("nested.value").GetInt32());
+
+        var cluster = Assert.Single((await MergedAsync($"{first},{second}", LowTile, selector))["stops"]);
+        var members = JsonDocument.Parse((string)cluster["members"]!).RootElement.EnumerateArray()
+            .ToDictionary(m => m.GetProperty("key").GetString()!, m => m.GetProperty("data").GetProperty("route_id").GetString());
+        Assert.Equal(new Dictionary<string, string?> { [first] = "R-a1", [second] = "R-bb2" }, members);
+    }
+
+    [Fact]
     public async Task UnknownAndNotYetLoadedKeysAreSkipped()
     {
         var known = Key();
@@ -154,6 +176,8 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
     [InlineData("?keys=a&operationmode=lines", "")]
     [InlineData("?keys=a&displaytracksonzoomlevel=23", "")]
     [InlineData("?keys=a&enableclustering=maybe", "")]
+    [InlineData("?keys=a&jsonselector=name'--", "")]
+    [InlineData("?keys=a&jsonselector=name,,id", "")]
     public async Task InvalidKeysOrTileParametersAreProblems(string query, string tile)
     {
         if (query == "?keys=too-many")
@@ -182,6 +206,9 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
     [InlineData(HighTile, "&operationmode=tracks")]
     [InlineData(LowTile, "")]
     [InlineData(LowTile, "&operationmode=pointsandtracks&displaytracksonzoomlevel=8")]
+    [InlineData(HighTile, "&jsonselector=route_id,nested.value")]
+    [InlineData(HighTile, "&jsonselector=route_id&enableclustering=false&operationmode=pointsandtracks")]
+    [InlineData(LowTile, "&jsonselector=route_id,nested.value")]
     public async Task SingleKeyMatchesTheSingleKeyEndpointPlusKey(string tile, string query)
     {
         var key = Key();
@@ -210,6 +237,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
         var keys = operation.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "keys");
         Assert.True(keys.GetProperty("required").GetBoolean());
         Assert.Equal(LayerKey.ListPattern, keys.GetProperty("schema").GetProperty("pattern").GetString());
+        Assert.Contains(operation.GetProperty("parameters").EnumerateArray(), p => p.GetProperty("name").GetString() == "jsonselector");
         Assert.True(operation.GetProperty("responses").GetProperty("200").GetProperty("content")
             .TryGetProperty("application/vnd.mapbox-vector-tile", out _));
         Assert.True(operation.GetProperty("responses").TryGetProperty("204", out _));
