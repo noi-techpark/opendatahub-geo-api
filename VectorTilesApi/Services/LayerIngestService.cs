@@ -7,10 +7,10 @@ using OpenDataHubVectorTileApi.Models;
 
 namespace OpenDataHubVectorTileApi.Services;
 
-public sealed class LayerIngestService(LayerStore store, IHttpClientFactory httpClientFactory,
-    ILogger<LayerIngestService> logger) : BackgroundService
+public sealed class LayerIngestService(LayerStore store, LayerSpool spool, ILogger<LayerIngestService> logger)
+    : BackgroundService
 {
-    private record Load(string Key, string Version, string Source, Guid Id, CancellationTokenSource Cancellation);
+    private record Load(string Key, string Version, string SpoolPath, Guid Id, CancellationTokenSource Cancellation);
 
     private readonly Channel<Load> _queue = Channel.CreateUnbounded<Load>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Dictionary<string, Load> _active = new();
@@ -20,25 +20,36 @@ public sealed class LayerIngestService(LayerStore store, IHttpClientFactory http
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
         await store.InitializeAsync(cancellationToken);
+        spool.Reset();
         await base.StartAsync(cancellationToken);
     }
 
-    public async Task<LayerStatus> IngestAsync(string key, LayerIngestRequest request, CancellationToken cancellationToken)
+    /// <summary>Takes ownership of the spool file: it is deleted after the load, or here if the load is never queued.</summary>
+    public async Task<LayerStatus> IngestAsync(string key, string version, string spoolPath, CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken);
         try
         {
-            if (!_accepting)
-                throw new InvalidOperationException("Layer ingest is shutting down.");
-            var load = new Load(key, request.Version, request.Source, Guid.NewGuid(), new CancellationTokenSource());
+            await _gate.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            spool.Delete(spoolPath);
+            throw;
+        }
+        try
+        {
+            var load = new Load(key, version, spoolPath, Guid.NewGuid(), new CancellationTokenSource());
             LayerStatus status;
             try
             {
-                status = await store.BeginAsync(key, request.Version, load.Id, cancellationToken);
+                if (!_accepting)
+                    throw new InvalidOperationException("Layer ingest is shutting down.");
+                status = await store.BeginAsync(key, version, load.Id, cancellationToken);
             }
             catch
             {
                 load.Cancellation.Dispose();
+                spool.Delete(spoolPath);
                 throw;
             }
             if (_active.TryGetValue(key, out var previous))
@@ -104,30 +115,11 @@ public sealed class LayerIngestService(LayerStore store, IHttpClientFactory http
     private async Task RunAsync(Load load, CancellationToken stoppingToken)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(load.Cancellation.Token, stoppingToken);
-        // Includes response-body streaming, which HttpClient.Timeout does not cover with ResponseHeadersRead.
         cancellation.CancelAfter(TimeSpan.FromHours(1));
         var token = cancellation.Token;
         try
         {
-            using var client = httpClientFactory.CreateClient("layer-ingest");
-            using var response = await client.GetAsync(load.Source, HttpCompletionOption.ResponseHeadersRead, token);
-            response.EnsureSuccessStatusCode();
-            await using var stream = await response.Content.ReadAsStreamAsync(token);
-            var batch = new List<LayerFeature>(256);
-            var batchSize = 0;
-            await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream, token))
-            {
-                batch.Add(feature);
-                batchSize += feature.Geometry.GetRawText().Length + feature.Props.GetRawText().Length;
-                if (batch.Count < 256 && batchSize < 1024 * 1024)
-                    continue;
-                if (!await store.AppendAsync(load.Key, load.Version, load.Id, batch, token))
-                    throw new OperationCanceledException("Ingest superseded.");
-                batch.Clear();
-                batchSize = 0;
-            }
-            if (batch.Count > 0 && !await store.AppendAsync(load.Key, load.Version, load.Id, batch, token))
-                throw new OperationCanceledException("Ingest superseded.");
+            await AppendSpoolAsync(load, token);
             if (!await store.PublishAsync(load.Key, load.Id, token))
                 throw new OperationCanceledException("Ingest superseded.");
         }
@@ -137,7 +129,6 @@ public sealed class LayerIngestService(LayerStore store, IHttpClientFactory http
             {
                 OperationCanceledException => "Ingest cancelled or timed out.",
                 InvalidDataException => ex.Message,
-                HttpRequestException => "Source download failed.",
                 _ => "Layer ingest failed."
             };
             logger.LogWarning(ex, "Layer ingest {Key}/{RequestId} failed: {Error}", load.Key, load.Id, error);
@@ -164,6 +155,34 @@ public sealed class LayerIngestService(LayerStore store, IHttpClientFactory http
             {
                 _gate.Release();
             }
+        }
+    }
+
+    // The spool is deleted before publish or failure is recorded, so a caller that sees a final status sees no spool.
+    private async Task AppendSpoolAsync(Load load, CancellationToken token)
+    {
+        try
+        {
+            await using var stream = spool.Open(load.SpoolPath);
+            var batch = new List<LayerFeature>(256);
+            var batchSize = 0;
+            await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream, token))
+            {
+                batch.Add(feature);
+                batchSize += feature.Geometry.GetRawText().Length + feature.Props.GetRawText().Length;
+                if (batch.Count < 256 && batchSize < 1024 * 1024)
+                    continue;
+                if (!await store.AppendAsync(load.Key, load.Version, load.Id, batch, token))
+                    throw new OperationCanceledException("Ingest superseded.");
+                batch.Clear();
+                batchSize = 0;
+            }
+            if (batch.Count > 0 && !await store.AppendAsync(load.Key, load.Version, load.Id, batch, token))
+                throw new OperationCanceledException("Ingest superseded.");
+        }
+        finally
+        {
+            spool.Delete(load.SpoolPath);
         }
     }
 }

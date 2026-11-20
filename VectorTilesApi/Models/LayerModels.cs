@@ -6,8 +6,6 @@ using System.Text.RegularExpressions;
 
 namespace OpenDataHubVectorTileApi.Models;
 
-public record LayerIngestRequest(string Source, string Version);
-
 public record LayerStatus(string Key, string Version, string Status, long FeatureCount,
     double[]? Bounds, string[] Layers, string? Error);
 

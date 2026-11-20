@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-using System.Collections.Concurrent;
-using System.Net;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
+using OpenDataHubVectorTileApi.Services;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -19,10 +19,16 @@ public class PostgisCollection : ICollectionFixture<PostgisApiFactory> { }
 public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     public const string Token = "local-test-ingest-token";
+    public const long MaxBodyBytes = 16 * 1024 * 1024;
     private readonly string _database = "geo_test_" + Guid.NewGuid().ToString("N");
     private string _adminConnection = "";
     public string ConnectionString { get; private set; } = "";
-    public ConcurrentDictionary<string, Func<CancellationToken, Task<HttpResponseMessage>>> Sources { get; } = new();
+    public string SpoolDirectory { get; } = Path.Combine(Path.GetTempPath(), "geo-test-spool-" + Guid.NewGuid().ToString("N"));
+
+    private Func<Stream, Stream>? _wrapNextSpool;
+
+    /// <summary>Wraps the next spool file opened by the loader; lets a test hold a load in progress.</summary>
+    public void WrapNextSpool(Func<Stream, Stream> wrap) => _wrapNextSpool = wrap;
 
     public async Task InitializeAsync()
     {
@@ -44,18 +50,15 @@ public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["PG_CONNECTION"] = ConnectionString,
-            ["GEO_INGEST_TOKEN"] = Token
+            ["GEO_INGEST_TOKEN"] = Token,
+            ["GEO_INGEST_SPOOL_DIR"] = SpoolDirectory,
+            ["GEO_INGEST_MAX_BODY_BYTES"] = MaxBodyBytes.ToString()
         }));
-        builder.ConfigureServices(services => services.AddHttpClient("layer-ingest")
-            .ConfigurePrimaryHttpMessageHandler(() => new SourceHandler(Sources)));
+        builder.ConfigureServices(services => services.AddSingleton<LayerSpool>(provider => new WrappingSpool(this,
+            provider.GetRequiredService<IConfiguration>(), provider.GetRequiredService<ILogger<LayerSpool>>())));
     }
 
-    public string Source(string content)
-    {
-        var path = "/" + Guid.NewGuid().ToString("N");
-        Sources[path] = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(content) });
-        return "http://source.test" + path;
-    }
+    public string[] SpoolFiles() => Directory.Exists(SpoolDirectory) ? Directory.GetFiles(SpoolDirectory) : [];
 
     async Task IAsyncLifetime.DisposeAsync()
     {
@@ -65,13 +68,18 @@ public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         await admin.OpenAsync();
         await using var drop = new NpgsqlCommand($"DROP DATABASE IF EXISTS {_database} WITH (FORCE)", admin);
         await drop.ExecuteNonQueryAsync();
+        if (Directory.Exists(SpoolDirectory))
+            Directory.Delete(SpoolDirectory, true);
     }
 
-    private sealed class SourceHandler(ConcurrentDictionary<string, Func<CancellationToken, Task<HttpResponseMessage>>> sources) : HttpMessageHandler
+    private sealed class WrappingSpool(PostgisApiFactory factory, IConfiguration configuration, ILogger<LayerSpool> logger)
+        : LayerSpool(configuration, logger)
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            sources.TryGetValue(request.RequestUri!.AbsolutePath, out var source)
-                ? source(cancellationToken)
-                : Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        public override Stream Open(string path)
+        {
+            var stream = base.Open(path);
+            var wrap = Interlocked.Exchange(ref factory._wrapNextSpool, null);
+            return wrap == null ? stream : wrap(stream);
+        }
     }
 }

@@ -4,6 +4,7 @@
 
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.FileProviders;
+using OpenDataHubVectorTileApi.OpenApi;
 using OpenDataHubVectorTileApi.Services;
 
 // Only load .env file if NOT running in Docker
@@ -35,6 +36,7 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
     options.UseInlineDefinitionsForEnums();
+    options.OperationFilter<StreamedRequestBodyFilter>();
 });
 
 builder.Services.AddResponseCompression();
@@ -42,13 +44,9 @@ builder.Services.AddResponseCompression();
 // Register the VectorTileService
 builder.Services.AddScoped<IVectorTileService, VectorTileService>();
 builder.Services.AddSingleton<LayerStore>();
+builder.Services.AddSingleton<LayerSpool>();
 builder.Services.AddSingleton<LayerIngestService>();
 builder.Services.AddHostedService(services => services.GetRequiredService<LayerIngestService>());
-builder.Services.AddHttpClient("layer-ingest", client =>
-{
-    client.Timeout = TimeSpan.FromMinutes(2);
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("odh-geo-api/1.0");
-}).RemoveAllLoggers();
 
 // Add CORS if needed for web clients
 builder.Services.AddCors(options =>

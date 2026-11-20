@@ -255,39 +255,50 @@ GET /api/tiles/odhactivitypoi/12/2178/1430.pbf
 
 ## Generic layers
 
-Generic layers load geometry from an HTTP(S) GeoJSONSeq file into geo-api's own PostGIS database. Keys are opaque strings matching `[a-z0-9.-]+`, for example `sta-public-transport.gtfs-static`. geo-api does not read catalog tables or interpret dataset identifiers.
+Generic layers load geometry from a GeoJSONSeq request body into geo-api's own PostGIS database. Keys are opaque strings matching `[a-z0-9.-]+`, for example `sta-public-transport.gtfs-static`. geo-api does not read catalog tables or interpret dataset identifiers.
 
 ### Endpoints
 
 | Method | URL | Description |
 |--------|-----|-------------|
-| `POST` | `/api/layers/{key}` | Start a background ingest; returns `202 Accepted`, a status object and a `Location` header |
+| `POST` | `/api/layers/{key}?version={version}` | Spool the GeoJSONSeq body and start a background ingest; returns `202 Accepted`, a status object and a `Location` header |
 | `GET` | `/api/layers/{key}` | Read the latest ingest status; returns `404` for an unknown key |
 | `DELETE` | `/api/layers/{key}` | Cancel an ingest and remove the layer and all its features; returns `204`, including for an unknown key |
 | `GET` | `/api/tiles/layer/{key}/{z}/{x}/{y}.pbf` | Fetch a multi-layer MVT from the active version; returns `204` when empty or no version is active |
 
-`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, request bodies and tile parameters return `400`.
+`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, a missing or invalid `version`, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
 
 ### Ingest request
 
 ```http
-POST /api/layers/sta-public-transport.gtfs-static
+POST /api/layers/sta-public-transport.gtfs-static?version=snapshot-123
 Authorization: Bearer <GEO_INGEST_TOKEN>
-Content-Type: application/json
+Content-Type: application/geo+json-seq
+Transfer-Encoding: chunked
 
-{"source":"http://minio:9000/catalog-internal/features/gtfs.geojsonseq?signature=...","version":"snapshot-123"}
+<GeoJSONSeq, streamed>
 ```
 
-The source can be a presigned URL. The file contains one GeoJSON Feature per line in EPSG:4326; RFC 8142 record separators (`RS`, byte `0x1e`) are accepted but optional. Blank lines are ignored. Each feature requires a string or numeric `id`, a non-null geometry, and a non-empty `properties.layer` naming its MVT layer:
+`version` is a required query parameter: a non-empty string of at most 256 printable characters, for example the profile or job id that produced the layer. The body is UTF-8 GeoJSONSeq in EPSG:4326 with `Content-Type: application/geo+json-seq` (a `charset` parameter, if present, must be `utf-8`). It holds one GeoJSON Feature per line; RFC 8142 record separators (`RS`, byte `0x1e`) are accepted but optional. Blank lines are ignored. Each feature requires a string or numeric `id`, a non-null geometry, and a non-empty `properties.layer` naming its MVT layer:
 
 ```json
 {"type":"Feature","id":"stop-1","properties":{"layer":"stops","name":"Central","route_id":"R1"},"geometry":{"type":"Point","coordinates":[11.35,46.5]}}
 {"type":"Feature","id":"shape-1","properties":{"layer":"shapes","route_id":"R1"},"geometry":{"type":"LineString","coordinates":[[11.34,46.5],[11.36,46.5]]}}
 ```
 
-All properties except `layer` are stored as JSONB. IDs must be unique within each MVT layer in a load. Duplicate IDs, malformed features, unparseable geometries and failed downloads fail the entire load. An empty file is a valid ready layer with zero features, null bounds and no MVT layers.
+All properties except `layer` are stored as JSONB. IDs must be unique within each MVT layer in a load. Duplicate IDs, malformed features and unparseable geometries fail the entire load. A zero-byte body is rejected with `400`; a body containing only blank lines or record separators is a valid ready layer with zero features, null bounds and no MVT layers. Use `DELETE` to remove a layer.
 
-Downloads are streamed and inserts are batched at 256 features or approximately 1 MiB of geometry/properties, whichever comes first. Memory use is bounded by the batch plus the largest feature. Response headers have a two-minute timeout; the full load, including body streaming, has a one-hour timeout.
+With curl:
+
+```bash
+curl -X POST "http://localhost:8090/api/layers/sta-public-transport.gtfs-static?version=snapshot-123" \
+  -H "Authorization: Bearer $GEO_INGEST_TOKEN" -H "Content-Type: application/geo+json-seq" \
+  -T shapes.geojsonseq
+```
+
+The request is answered once the whole body has been written to a spool file on local disk (`GEO_INGEST_SPOOL_DIR`); the body is copied in 80 KiB chunks and never held in memory. The token, key, version and content type are checked before any byte is read; a declared `Content-Length` over the limit is rejected up front, a chunked body as soon as it crosses the limit. If the client disconnects or the body exceeds the limit, the spool file is deleted and the layer is left untouched: no status change, the active version keeps serving tiles. After `202`, the background loader reads the spool file and inserts in batches of 256 features or approximately 1 MiB of geometry/properties, whichever comes first, so memory use is bounded by the batch plus the largest feature. The spool file is deleted before the load is recorded as `ready` or `failed`, and leftover spool files are removed at startup. A load has a one-hour timeout.
+
+The body limit applies to this endpoint only (Kestrel's per-request `MaxRequestBodySize`); every other endpoint keeps the server default. Clients streaming large layers must use a request timeout long enough to upload the whole body; a reverse proxy in front of geo-api must allow the same body size and not buffer the request.
 
 ### Layer status and version swaps
 
@@ -305,7 +316,7 @@ Downloads are streamed and inserts are batched at 256 features or approximately 
 
 `status` is `loading`, `ready` or `failed`. `version` identifies the latest requested load. During a replacement load, `featureCount`, `bounds` and `layers` continue to describe the active version. A first load has zero features, null bounds and an empty layer list until publication. Errors appear in `error` when a load fails; the previous active version remains available as tiles.
 
-A successful load publishes its features and metadata atomically, deleting previous generations in the same transaction. Reloading the same version string also uses an independent internal generation. Concurrent requests for a key replace and cancel the earlier load; a superseded job cannot publish over the newer request or resurrect a deleted key. Run one geo-api ingest service instance per geo database. On restart, interrupted loads become `failed` and their unfinished features are removed; the active version remains available.
+A successful load publishes its features and metadata atomically, deleting previous generations in the same transaction. Ingest is idempotent per key and version: repeating a request with the same key, version and body yields the same ready layer. The repeat reloads into an independent internal generation, so a retry after a failed or interrupted load needs no special handling. Concurrent requests for a key replace and cancel the earlier load; a superseded job cannot publish over the newer request or resurrect a deleted key. Run one geo-api ingest service instance per geo database. On restart, interrupted loads become `failed` and their unfinished features are removed; the active version remains available.
 
 ### Layer tiles
 
@@ -326,7 +337,13 @@ Generic selectors can select any property, using alphanumeric/underscore path se
 
 ### Database and configuration
 
-Use `PG_CONNECTION` for geo-api's own database, or the standard .NET `ConnectionStrings__PostgreSQL` environment variable. `GEO_INGEST_TOKEN` configures the ingest bearer token. The database user needs permission to enable PostGIS and create tables/indexes on first startup.
+Use `PG_CONNECTION` for geo-api's own database, or the standard .NET `ConnectionStrings__PostgreSQL` environment variable. `GEO_INGEST_TOKEN` configures the ingest bearer token.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GEO_INGEST_TOKEN` | — | Bearer token for `POST` and `DELETE` on `/api/layers/{key}`; writes are disabled when unset |
+| `GEO_INGEST_MAX_BODY_BYTES` | `2147483648` (2 GiB) | Largest accepted ingest body |
+| `GEO_INGEST_SPOOL_DIR` | `<temp>/geo-api-ingest` | Directory for spooled ingest bodies; needs free space for the largest concurrent uploads and must be writable by the service user | The database user needs permission to enable PostGIS and create tables/indexes on first startup.
 
 `VectorTilesApi/Migrations/001_layers.sql` is embedded in the service and applied at startup inside a transaction with an advisory lock. It is idempotent and creates `layer`, `layer_feature`, the version/layer/ID primary key and a GiST geometry index. There is no separate migration command. Startup requires a reachable database.
 
