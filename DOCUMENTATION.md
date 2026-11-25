@@ -44,21 +44,20 @@ Reduces the number of vertices in a line/polygon based on zoom level. At low zoo
 
 ---
 
-### 4. Cluster points — `ST_ClusterDBSCAN` + `ST_SnapToGrid` + `ST_Centroid`
+### 4. Cluster points — grid cells + `AVG`
 
 ```sql
-ST_ClusterDBSCAN(ST_Transform(geom, 3857), eps := tile_width_3857 / 512 * 12, minpoints := 1) OVER ()
-                                      -- 1. merge markers overlapping on screen (< 12 px apart)
-ST_SnapToGrid(center, tile_width / 32) -- 2. up to zoom 16: merge those groups on a grid
-ST_Centroid(ST_Collect(geom))          -- place the marker at the center of the group
+floor((lon + 180) / 360 * 2^zoom * cells_per_tile)            -- cell column in the Web Mercator world grid
+floor((0.5 - ln((1 + sin(lat)) / (1 - sin(lat))) / 4π) * 2^zoom * cells_per_tile)   -- cell row
+GROUP BY cell_x, cell_y                                       -- one pass, one cluster per cell
+ST_MakePoint(AVG(lon), AVG(lat))                              -- the marker sits at the mean position of its members
 ```
 
-Clustering runs in two steps:
+Up to `clustermaxzoom` (default 16) every point falls into a cell of a grid laid over the tile and one `GROUP BY` produces one cluster per cell, with `count`, `cluster = true`, the mean position of its members and, for up to 10 points, `members`. A cell holding one point returns that point unchanged. The grid has a whole number of cells per tile edge, so cell edges coincide with tile edges and neighbouring tiles cluster identically. Every point inside the tile is counted: the per-tile scan limit of the content-type tiles does not apply to clustered layer tiles.
 
-1. Markers closer than 12 px on screen (on a 512 px tile) would overlap, so they are always merged first. This step uses distance, so a grid line can't split two almost identical points into two overlapping markers.
-2. Up to zoom 16, the groups from step 1 are merged further on a grid whose cell size shrinks as the zoom increases. From zoom 17 on, only overlapping markers stay merged.
+The cell size derives from `clusterradius` (default 50), which has the meaning of MapLibre's `clusterRadius` (1/512 of a tile) so that the defaults reproduce the density of the OpenDataHub databrowser map. A greedy radius-R clusterer leaves about one cluster per (1.7 R)² pixels of populated map (measured against supercluster on 16,000 accommodations at zoom 6 to 12), so a tile has `round(512 / (1.7 R))` cells per edge: 6 for the default, 30 for radius 10, 2 for radius 200.
 
-Points with identical coordinates therefore stay one cluster at every zoom, because zooming in can never separate them. Clusters with up to 10 points carry a `members` property, so clients can list the points instead of zooming in.
+Above `clustermaxzoom` there is no grid. Only points with identical coordinates stay merged, since zooming in can never separate them; all other points are returned on their own.
 
 ---
 
@@ -136,7 +135,9 @@ The response is a binary **Mapbox Vector Tile (protobuf)** file with content-typ
 | `jsonselector` | string | — | Dot-path fields from the `data` JSONB column to include in the tile properties. Comma-separated. See [jsonselector](#jsonselector). |
 | `operationmode` | enum | `points` | Controls what geometry is rendered. See [Operation modes](#operation-modes). |
 | `displaytracksonzoomlevel` | int | `12` | Minimum zoom level at which tracks are shown in `pointsandtracks` mode. Ignored for `tracks`-only mode (tracks always visible). Use with caution below zoom 11 — tile generation will be slow. |
-| `enableclustering` | bool | `true` | When `true`, nearby points are merged into a single cluster marker (see [Cluster points](#4-cluster-points--st_clusterdbscan--st_snaptogrid--st_centroid)). The `cluster` property on the feature is `true` and `count` holds the number of merged points. Clusters of up to 10 points also have `members`, a JSON array of `{id, data}`. From zoom 17 on only overlapping points (< 12 px apart) stay clustered. When `false`, every point is returned on its own, including points with identical coordinates. |
+| `enableclustering` | bool | `true` | When `true`, nearby points are merged into a single cluster marker (see [Cluster points](#4-cluster-points--grid-cells--avg)). The `cluster` property on the feature is `true` and `count` holds the number of merged points. Clusters of up to 10 points also have `members`, a JSON array of `{id, data}`. Above `clustermaxzoom` only points with identical coordinates stay clustered. When `false`, every point is returned on its own, including points with identical coordinates. |
+| `clusterradius` | int | `50` | 10 to 200. Size of the clusters, as MapLibre's `clusterRadius` in 1/512 of a tile; larger values give fewer, larger clusters. Ignored when `enableclustering=false`. |
+| `clustermaxzoom` | int | `16` | 0 to 24. Highest zoom level that clusters points on the grid; above it only points with identical coordinates stay merged. Ignored when `enableclustering=false`. |
 | `begindate` | date | — | Only type `event`. Returns events whose event dates overlap the period starting at this date (`gen_eventdates && tsrange(begindate, enddate)`). Format `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm`. |
 | `enddate` | date | — | Only type `event`. Upper bound of the period; a date without time includes the whole day. Can be combined with `begindate` or used alone. |
 | `active` | bool / `null` | `true` | Filter by active state (`gen_active = @active`). `active=null` returns active and inactive records (an empty `active=` keeps the default `true`). Silently ignored on types without a `gen_active` column (`tag`, `geoshape`, …). |
@@ -328,7 +329,9 @@ GET /api/tiles/layer/sta-public-transport.gtfs-static/14/8708/5795.pbf?operation
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `operationmode` | enum | `points` | `points`, `tracks` or `pointsandtracks`, using the same geometry pipeline as type-based tiles |
-| `enableclustering` | bool | `true` | Apply point clustering independently inside each MVT layer, including overlap merging at high zoom |
+| `enableclustering` | bool | `true` | Apply point clustering independently inside each MVT layer |
+| `clusterradius` | int | `50` | 10 to 200, as for type-based tiles |
+| `clustermaxzoom` | int | `16` | 0 to 24, as for type-based tiles |
 | `displaytracksonzoomlevel` | int | `12` | Minimum zoom for lines/polygons in `pointsandtracks`; `tracks` renders them from zoom 0 |
 | `jsonselector` | string | — | Comma-separated property paths; supports dot and bracket notation, e.g. `name,Mapping['provider.example'].id` |
 
@@ -349,14 +352,18 @@ One tile over several keys, for a client that shows the layers of several keys a
 | `keys` | string | — | Required. 1 to 100 comma-separated keys matching `[a-z0-9.-]+`, without blanks or empty entries; duplicates are ignored |
 | `operationmode` | enum | `points` | As for single-key layer tiles |
 | `enableclustering` | bool | `true` | As for single-key layer tiles; clusters span all keys of an MVT layer |
+| `clusterradius` | int | `50` | As for single-key layer tiles |
+| `clustermaxzoom` | int | `16` | As for single-key layer tiles |
 | `displaytracksonzoomlevel` | int | `12` | As for single-key layer tiles |
 | `jsonselector` | string | — | As for single-key layer tiles, applied to the features of every key and to cluster `members` |
 
 - Features of every key are merged per layer name: the tile holds exactly one MVT layer per distinct name (MVT forbids repeated names), so points of different keys cluster together.
 - Every feature carries the properties of the single-key endpoint plus `key`, its layer key. A cluster's `key` is the sorted, comma-separated list of the distinct keys of its members (a single key when they all share one); each entry of its `members` (clusters of up to 10 points) is `{"id", "key", "data"}`. IDs are unique only within a key, so `id` together with `key` identifies a feature.
+- Every cluster (`count` above 1) also carries `counts`: the number of its members per key, as a JSON object in a string property (an MVT property cannot be nested), for example `"{\"accommodation.accommodations\":237,\"parking.stations\":63}"`. Its keys are exactly the keys named in the cluster's `key` and its values add up to `count`, also when all members share one key. A single feature has no `counts`, and the single-key endpoint never sends it. `counts` is computed in the same grid `GROUP BY` pass as `count`, from a sub-aggregate per cell and key; it adds no query per tile and does not change which `members` are listed.
 - Unknown keys, keys whose first load is still running or failed, and keys without features in the tile are skipped; a layer still loading a replacement serves its active version. When no key contributes a feature the response is `204`.
 - `data` holds the properties selected by `jsonselector` as JSON text, or the feature's `name` (falling back to `Shortname`) without a selector. An invalid selector returns `400`.
-- The per-tile point limits of the shared pipeline (5,000 below zoom 8, 10,000 below zoom 12) apply to each merged MVT layer, not to each key.
+- Without clustering, the per-tile point limits of the shared pipeline (5,000 below zoom 8, 10,000 below zoom 12) apply to each merged MVT layer, not to each key. Clustered tiles count every point.
+- Rendered layer tiles are kept in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables) up to `GEO_TILE_CACHE_MAX_BYTES` (default 64 MiB). The cache key holds the active version of every key, so a version swap is never served from a tile of the previous version.
 - Tile coordinates use zoom 0–24. Invalid keys or tile parameters return `400` as `application/problem+json`. Tiles are served as `application/vnd.mapbox-vector-tile`.
 
 ### Database and configuration

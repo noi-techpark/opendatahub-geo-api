@@ -105,6 +105,17 @@ public class ClusteringTests
         Assert.NotNull(feature["members"]);
     }
 
+    [Fact]
+    public async Task ClusterMaxZoomAndRadiusApplyToContentTypeTiles()
+    {
+        var below = await GetFeatures(NearLon, NearLat, 16, NearIds, "&clustermaxzoom=16&clusterradius=50");
+        Assert.Equal(2, Count(Assert.Single(below)));
+
+        var above = await GetFeatures(NearLon, NearLat, 16, NearIds, "&clustermaxzoom=15");
+        Assert.Equal(2, above.Count);
+        Assert.All(above, f => Assert.False(IsCluster(f)));
+    }
+
     [Theory]
     [InlineData(19)]
     [InlineData(22)]

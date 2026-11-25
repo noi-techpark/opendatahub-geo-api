@@ -21,10 +21,63 @@ public class LayerTileQueryTests
         Assert.Contains("f.generation = l.active_id", query);
         Assert.Contains("f.layer = names.name", query);
         Assert.Contains("@mvt_layer", query);
-        Assert.Equal(points && cluster, query.Contains("ST_ClusterDBSCAN"));
+        Assert.Equal(points && cluster, query.Contains("GROUP BY cell_x, cell_y"));
+        Assert.DoesNotContain("ST_ClusterDBSCAN", query);
         Assert.Equal(tracks, query.Contains("ST_Simplify"));
         if (tracks)
             Assert.Contains($"@zoom >= {threshold}", query);
+    }
+
+    [Fact]
+    public void ClusteringScansEveryPointOfTheTileOnlyWhenItClusters()
+    {
+        Assert.DoesNotContain("LIMIT CASE", VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12));
+        Assert.DoesNotContain("LIMIT CASE", VectorTileService.CreateLayersTileQuery(null, AllowedOperationMode.points, true, 12));
+        Assert.Contains("LIMIT CASE", VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, false, 12));
+    }
+
+    [Fact]
+    public void ClusterSettingsDefaultToTheDatabrowserMap()
+    {
+        var query = VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12);
+        Assert.Contains("@zoom <= 16", query);
+        Assert.Contains("* 6 AS cells_per_axis", query);
+        Assert.Equal(ClusterOptions.Default, new ClusterOptions());
+    }
+
+    [Theory]
+    [InlineData(10, 9, 30)]
+    [InlineData(50, 16, 6)]
+    [InlineData(100, 3, 3)]
+    [InlineData(200, 24, 2)]
+    public void ClusterSettingsReachTheQuery(int radius, int maxZoom, int cells)
+    {
+        var options = new ClusterOptions(radius, maxZoom);
+        Assert.Equal(cells, options.CellsPerTile);
+        foreach (var query in new[]
+        {
+            VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12, options),
+            VectorTileService.CreateLayersTileQuery(null, AllowedOperationMode.pointsandtracks, true, 12, options)
+        })
+        {
+            Assert.Contains($"@zoom <= {maxZoom}", query);
+            Assert.Contains($"* {cells} AS cells_per_axis", query);
+        }
+    }
+
+    [Theory]
+    [InlineData(9, 16)]
+    [InlineData(201, 16)]
+    [InlineData(50, -1)]
+    [InlineData(50, 25)]
+    public void ClusterSettingsOutsideTheirBoundsAreRejected(int radius, int maxZoom)
+    {
+        var options = new ClusterOptions(radius, maxZoom);
+        Assert.False(options.IsValid);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12, options));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VectorTileService.CreateLayersTileQuery(null, AllowedOperationMode.points, true, 12, options));
     }
 
     [Theory]
@@ -59,13 +112,15 @@ public class LayerTileQueryTests
         Assert.Contains("l.key = ANY(@keys)", query);
         Assert.Contains("f.generation = l.active_id", query);
         Assert.Contains("f.layer = names.name", query);
-        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("string_agg(DISTINCT key, ',' ORDER BY key) AS key"));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("array_agg(key) AS key_list"));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("to_json(per_key.key)"));
         Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("'key', key"));
         Assert.Contains(" key,", query);
 
         var single = VectorTileService.CreateLayerTileQuery(null, mode, cluster, 12);
         Assert.DoesNotContain("@keys", single);
         Assert.DoesNotContain(" key,", single);
+        Assert.DoesNotContain("counts", single);
     }
 
     [Theory]

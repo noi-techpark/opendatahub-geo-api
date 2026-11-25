@@ -223,7 +223,10 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
         foreach (var (layer, features) in expected)
         {
             Assert.All(actual[layer], f => Assert.Equal(key, f["key"]));
-            Assert.Equal(Normalize(features), Normalize(actual[layer].Select(f => Without(f, "key"))));
+            Assert.All(actual[layer], f => Assert.Equal(
+                f.GetValueOrDefault("count") is > 1L ? JsonSerializer.Serialize(new Dictionary<string, object?> { [key] = f["count"] }) : null,
+                f.GetValueOrDefault("counts")));
+            Assert.Equal(Normalize(features), Normalize(actual[layer].Select(f => Without(Without(f, "key"), "counts"))));
         }
     }
 

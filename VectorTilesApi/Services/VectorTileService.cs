@@ -61,7 +61,8 @@ public partial class VectorTileService : IVectorTileService
         DateTime? begindate = null,
         DateTime? enddate = null,
         bool? active = true,
-        string? publishedon = null
+        string? publishedon = null,
+        ClusterOptions? clusterOptions = null
         )
     {
         try
@@ -113,7 +114,8 @@ public partial class VectorTileService : IVectorTileService
                 clusterpoints, 
                 showpoints,
                 showtracks,
-                showtracksatzoomlevel
+                showtracksatzoomlevel,
+                clusterOptions: clusterOptions
                 );
     
             await using var cmd = new NpgsqlCommand(query, connection);
@@ -205,8 +207,11 @@ public partial class VectorTileService : IVectorTileService
         bool showpoints,
         bool showtracks,
         int showtracksatzoomlevel,
-        bool withKey = false)
+        bool withKey = false,
+        ClusterOptions? clusterOptions = null,
+        bool unlimitedWhenClustering = false)
     {   
+        clusterOptions ??= ClusterOptions.Default;
         if(showpoints && !showtracks)
             return CreateQueryRawSQLPointsOnly(
                 clusterpoints,
@@ -219,7 +224,9 @@ public partial class VectorTileService : IVectorTileService
                 idlistquery,
                 additionalwhereclause,
                 type,
-                withKey
+                withKey,
+                clusterOptions,
+                unlimitedWhenClustering
             );
 
         return CreateQueryRawSQLBasedOnParameters(
@@ -237,7 +244,9 @@ public partial class VectorTileService : IVectorTileService
             idlistquery,
             additionalwhereclause,
             type,
-            withKey
+            withKey,
+            clusterOptions,
+            unlimitedWhenClustering
             );      
     }
 
@@ -256,31 +265,28 @@ public partial class VectorTileService : IVectorTileService
         string idlistquery,
         string additionalwhereclause,
         string? type,
-        bool withKey
+        bool withKey,
+        ClusterOptions clusterOptions,
+        bool unlimitedWhenClustering
         )
     {
        string Key(string column) => withKey ? column : "";
+       var pointLimit = PointScanLimit(clusterpoints && unlimitedWhenClustering, 5000, 10000);
 
        string pointsCte = showpoints ? $@"
     points AS (
         SELECT
             id,{Key(" key,")}
             {jsonselectorquery},
-            {geometrycentercolumn} AS geom,
-            ST_XMax(bounds.geom) - ST_XMin(bounds.geom) AS tile_width
+            {geometrycentercolumn} AS geom
         FROM {tableName}, bounds
         WHERE ST_Intersects(
             {geometrycentercolumn},
             bounds.geom
-        ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}
-        LIMIT CASE
-            WHEN @zoom < 8  THEN 5000
-            WHEN @zoom < 12 THEN 10000
-            ELSE NULL
-        END
+        ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
     ),
 
-    {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey)},
+    {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey, clusterOptions)},
 
     mvtgeom_points AS (
         SELECT
@@ -288,12 +294,12 @@ public partial class VectorTileService : IVectorTileService
             c.data,
             c.count,
             (c.count > 1) AS cluster,
-            c.members,{Key(" c.key,")}
+            c.members,{Key(" c.key, c.counts,")}
             ST_AsMVTGeom(c.geom, bounds.geom, 4096, 256, true) AS geom
         FROM clustered c, bounds
     )" : $@"
     mvtgeom_points AS (
-        SELECT null::text AS id, null::text AS data, null::int AS count, false AS cluster, null::text AS members,{Key(" null::text AS key,")} null::geometry AS geom
+        SELECT null::text AS id, null::text AS data, null::int AS count, false AS cluster, null::text AS members,{Key(" null::text AS key, null::text AS counts,")} null::geometry AS geom
         WHERE false
     )";
 
@@ -344,13 +350,13 @@ return $@"
 
     SELECT ST_AsMVT(mvtgeom.*, {(type == null ? "@mvt_layer" : $"'{type}'")}, 4096, 'geom')
     FROM (
-        SELECT id, data::text, null AS count, false AS cluster, null::text AS members, 'track' AS geom_type, {Key("key, ")}geom
+        SELECT id, data::text, null AS count, false AS cluster, null::text AS members, 'track' AS geom_type, {Key("key, null::text AS counts, ")}geom
         FROM mvtgeom_tracks
         WHERE geom IS NOT NULL
 
         UNION ALL
 
-         SELECT id, data::text, count, cluster, members, 'point' AS geom_type, {Key("key, ")}geom
+         SELECT id, data::text, count, cluster, members, 'point' AS geom_type, {Key("key, counts, ")}geom
         FROM mvtgeom_points
         WHERE geom IS NOT NULL        
     ) mvtgeom;";
@@ -367,16 +373,14 @@ return $@"
         string idlistquery,
         string additionalwhereclause,
         string? type,
-        bool withKey
+        bool withKey,
+        ClusterOptions clusterOptions,
+        bool unlimitedWhenClustering
     )
     {
         string Key(string column) => withKey ? column : "";
 
-        // At low zoom levels, cap how many points we scan per tile to avoid
-        // hammering 300k rows. The grid clustering will reduce them anyway,
-        // so fetching more than this adds no visual value.
-        const int lowZoomLimit = 5000;
-        const int midZoomLimit = 10000;
+        var pointLimit = PointScanLimit(clusterpoints && unlimitedWhenClustering, 5000, 10000);
 
         return $@"
         WITH bounds AS (
@@ -384,27 +388,19 @@ return $@"
                 ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326) AS geom
         ),
 
-        -- Pull only the points that intersect the tile, capped per zoom level
-        -- to avoid full-table scans at low zoom on large datasets
         points AS (
             SELECT
                 id,{Key(" key,")}
                 {jsonselectorquery},
-                {geometrycentercolumn} AS geom,
-                ST_XMax(bounds.geom) - ST_XMin(bounds.geom) AS tile_width
+                {geometrycentercolumn} AS geom
             FROM {tableName}, bounds
             WHERE ST_Intersects(
                 {geometrycentercolumn},
                 bounds.geom
-            ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}
-            LIMIT CASE
-                WHEN @zoom < 8  THEN {lowZoomLimit}
-                WHEN @zoom < 12 THEN {midZoomLimit}
-                ELSE NULL  -- no limit at high zoom, tile area is small
-            END
+            ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
         ),
 
-        {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey)},
+        {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey, clusterOptions)},
 
         mvtgeom AS (
             SELECT
@@ -412,7 +408,7 @@ return $@"
                 c.data::text,
                 c.count,
                 (c.count > 1) AS cluster,
-                c.members,{Key(" c.key,")}
+                c.members,{Key(" c.key, c.counts,")}
                 ST_AsMVTGeom(
                     c.geom,
                     bounds.geom,
@@ -427,19 +423,28 @@ return $@"
     }
 
 
-    // Markers closer than this distance (pixels on a 512px tile) overlap on screen and are always merged
-    private const int OverlapPixels = 12;
-
     // Clusters up to this size carry their members (id, data) so clients can list them
     private const int MaxClusterMembers = 10;
 
+    // Content-type tiles cap the rows scanned per tile at low zoom. Layer tiles that cluster scan every
+    // row, otherwise cluster counts would depend on which rows the cap happens to keep.
+    private static string PointScanLimit(bool unlimited, int lowZoomLimit, int midZoomLimit) => unlimited ? "" : $@"
+        LIMIT CASE
+            WHEN @zoom < 8  THEN {lowZoomLimit}
+            WHEN @zoom < 12 THEN {midZoomLimit}
+            ELSE NULL
+        END";
+
     /// <summary>
-    /// Creates the clustered CTE from the points CTE (id, data, geom, tile_width).
-    /// Clustering: 1. merge markers overlapping on screen (distance based, not split by grid lines),
-    /// 2. up to zoom 16 merge the resulting groups on a grid whose cell size shrinks with the zoom.
+    /// Creates the clustered CTE from the points CTE (id, data, geom).
+    /// Up to <see cref="ClusterOptions.MaxZoom"/> every point falls into a cell of a grid laid over the
+    /// tile (a whole number of cells per tile edge, so neighbouring tiles agree) and one pass groups by
+    /// cell. Above it only points with identical coordinates are merged, since zooming in can never
+    /// separate them. A cluster sits at the mean position of its members.
     /// Without clustering every point is returned on its own.
     /// </summary>
-    private static string CreatePointClusterCtes(bool clusterpoints, string jsonselectorquerycluster, bool withKey)
+    private static string CreatePointClusterCtes(bool clusterpoints, string jsonselectorquerycluster, bool withKey,
+        ClusterOptions options)
     {
         string Key(string column) => withKey ? column : "";
 
@@ -447,66 +452,82 @@ return $@"
         {
             return $@"
     clustered AS (
-        SELECT id, data, 1::bigint AS count, null::text AS members, {Key("key, ")}geom
+        SELECT id, data, 1::bigint AS count, null::text AS members, {Key("key, null::text AS counts, ")}geom
         FROM points
     )";
         }
 
+        var cells = options.CellsPerTile.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var maxZoom = options.MaxZoom.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
         return $@"
-    overlap AS (
+    located AS (
         SELECT
-            *,
-            ST_ClusterDBSCAN(
-                ST_Transform(geom, 3857),
-                eps := (@xmax - @xmin) / 512.0 * {OverlapPixels},
-                minpoints := 1
-            ) OVER () AS overlapgroup
-        FROM points
+            p.id,{Key(" p.key,")} p.data, p.geom, c.lon, c.lat,
+            power(2.0::float8, @zoom) * {cells} AS cells_per_axis,
+            sin(radians(LEAST(GREATEST(c.lat, -85.0511287798), 85.0511287798))) AS sin_lat
+        FROM points p
+        CROSS JOIN LATERAL (
+            SELECT ST_X(ST_Centroid(p.geom)) AS lon, ST_Y(ST_Centroid(p.geom)) AS lat
+        ) c
     ),
 
-    overlapcenter AS (
-        SELECT overlapgroup, ST_Centroid(ST_Collect(geom)) AS center
-        FROM overlap
-        GROUP BY overlapgroup
+    cells AS (
+        SELECT
+            loc.*,
+            CASE WHEN @zoom <= {maxZoom}
+                THEN floor((loc.lon + 180.0) / 360.0 * loc.cells_per_axis)
+                ELSE loc.lon
+            END AS cell_x,
+            CASE WHEN @zoom <= {maxZoom}
+                THEN floor((0.5 - ln((1 + loc.sin_lat) / (1 - loc.sin_lat)) / (4 * pi())) * loc.cells_per_axis)
+                ELSE loc.lat
+            END AS cell_y
+        FROM located loc
     ),
 
-    grid AS (
+    sized AS (
         SELECT
-            o.*,
-            CASE WHEN @zoom <= 16
-                THEN ST_SnapToGrid(
-                    c.center,
-                    o.tile_width /
-                    CASE
-                        WHEN @zoom < 8  THEN 16
-                        WHEN @zoom < 12 THEN 32
-                        ELSE 64
-                    END
-                )
-                ELSE c.center
-            END AS gridcell
-        FROM overlap o
-        JOIN overlapcenter c USING (overlapgroup)
+            s.id,{Key(" s.key,")} s.lon, s.lat, s.cell_x, s.cell_y, s.cell_count,
+            s.data AS member_data,
+            CASE WHEN s.cell_count = 1 THEN s.data END AS data
+        FROM (
+            SELECT cells.*, COUNT(*) OVER (PARTITION BY cell_x, cell_y) AS cell_count
+            FROM cells
+        ) s
     ),
 
-    clustered AS (
+    {(withKey ? "grouped" : "clustered")} AS (
         SELECT
+            cell_x, cell_y,
             MIN(id) AS id,
             CASE WHEN COUNT(*) = 1
                 THEN {jsonselectorquerycluster}
                 ELSE NULL
             END AS data,
             COUNT(*) AS count,
-            CASE WHEN COUNT(*) BETWEEN 2 AND {MaxClusterMembers}
-                THEN jsonb_agg(jsonb_build_object('id', id, {Key("'key', key, ")}'data', data) ORDER BY id{Key(", key")})::text
-                ELSE NULL
-            END AS members,{Key(@"
-            string_agg(DISTINCT key, ',' ORDER BY key) AS key,")}
-            ST_Centroid(ST_Collect(geom)) AS geom
-        FROM grid
-        GROUP BY gridcell
-    )";
+            (jsonb_agg(jsonb_build_object('id', id, {Key("'key', key, ")}'data', member_data) ORDER BY id{Key(", key")})
+                FILTER (WHERE cell_count BETWEEN 2 AND {MaxClusterMembers}))::text AS members,{Key(@"
+            array_agg(key) AS key_list,")}
+            ST_SetSRID(ST_MakePoint(AVG(lon), AVG(lat)), 4326) AS geom
+        FROM sized
+        GROUP BY cell_x, cell_y
+    ){CreateKeyCountsCte(withKey)}";
     }
+
+    // `key` and `counts` of a cluster come from the keys of its members; a single point needs no aggregation.
+    private static string CreateKeyCountsCte(bool withKey) => !withKey ? "" : @",
+
+    clustered AS (
+        SELECT g.id, g.data, g.count, g.members, COALESCE(k.key, g.key_list[1]) AS key, k.counts, g.geom
+        FROM grouped g
+        LEFT JOIN LATERAL (
+            SELECT string_agg(per_key.key, ',' ORDER BY per_key.key) AS key,
+                '{' || string_agg(to_json(per_key.key)::text || ':' || per_key.n, ',' ORDER BY per_key.key) || '}' AS counts
+            FROM (SELECT key, COUNT(*) AS n FROM unnest(g.key_list) AS key GROUP BY key) per_key
+            WHERE g.count > 1
+        ) k ON true
+    )";
 
     /// <summary>
     /// Calculate Web Mercator bounds for a tile

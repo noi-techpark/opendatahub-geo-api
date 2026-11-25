@@ -161,7 +161,17 @@ Controls what geometry is rendered in the vector tile. Accepted values:
 **Default:** `true`  
 **Applies to:** `points`, `pointsandtracks`
 
-When `true`, nearby points are clustered into a single circle with a count label at lower zoom levels. Clustering is automatically disabled above zoom level 17, where all points are rendered individually.
+When `true`, nearby points are clustered into a single circle with a count label at lower zoom levels. Above `clustermaxzoom` (default 16) points are rendered individually; only points with identical coordinates stay merged.
+
+---
+
+#### `clusterradius` and `clustermaxzoom`
+
+**Type:** `int`  
+**Default:** `50` (10 to 200) and `16` (0 to 24)  
+**Applies to:** all tile endpoints when clustering is enabled
+
+`clusterradius` has the meaning of MapLibre's `clusterRadius` (1/512 of a tile): larger values give fewer, larger clusters. `clustermaxzoom` is the highest zoom level that clusters points. The defaults match the OpenDataHub databrowser map.
 
 ---
 
@@ -269,27 +279,18 @@ initialize with config
 
 ## Server-Side Clustering
 
-Vector tiles use **grid-based clustering** (PostGIS `ST_SnapToGrid`) for low and mid zoom levels.
+Vector tiles use **grid clustering**: one `GROUP BY` over the cells of a grid laid over the tile (no pairwise distance search), so a tile of tens of thousands of points renders in well under a second.
 
-```sql
-ST_SnapToGrid(
-    geom,
-    (@xmax - @xmin) /
-    CASE
-        WHEN @zoom < 8 THEN 16
-        WHEN @zoom < 12 THEN 32
-        ELSE 64
-    END
-)
-```
-- Lower zoom → larger grid → bigger clusters  
-- Higher zoom → smaller grid → finer clusters  
-- Clustering is disabled from zoom ≥ 17 (original points returned)  
+- A tile has `round(512 / (1.7 × clusterradius))` cells per edge (6 with the default radius of 50), aligned to the tile edges so neighbouring tiles agree.
+- A cluster sits at the mean position of its members; a cell with one point returns that point unchanged.
+- Zoom levels above `clustermaxzoom` (default 16) are not clustered; only points with identical coordinates stay merged.
+- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version.
 
 **Cluster feature properties:**
 
 - `count` → number of aggregated points  
 - `cluster` → `true` / `false`
+- `members` → JSON array of `{id, data}` when the cluster holds 2 to 10 points
 
 
 ## License
