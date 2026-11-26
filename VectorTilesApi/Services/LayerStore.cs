@@ -18,6 +18,7 @@ public sealed class LayerStore : IDisposable
     private readonly MemoryCache _tileCache;
     private readonly TimeSpan _tileCacheTtl;
     private readonly Dictionary<string, InFlightRender> _rendering = [];
+    private const int DefaultRenderConcurrency = 8;
     private readonly SemaphoreSlim _renderSlots;
     private readonly int _renderConcurrency;
 
@@ -27,6 +28,7 @@ public sealed class LayerStore : IDisposable
         public CancellationTokenSource Cancellation { get; } = cancellation;
         public Task<byte[]> Task { get; set; } = System.Threading.Tasks.Task.FromResult<byte[]>([]);
         public int Waiters { get; set; }
+        public bool Abandoned { get; set; }
     }
 
     public LayerStore(IConfiguration configuration)
@@ -44,11 +46,11 @@ public sealed class LayerStore : IDisposable
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
         builder.Options = $"{builder.Options} -c jit=off".Trim();
         _dataSource = NpgsqlDataSource.Create(builder.ConnectionString);
-        // Tile renders may use at most half of the pool, so reads of layer status and ingest always find a connection.
-        var poolSize = builder.MaxPoolSize;
+        // The work is in the database, so the cap does not follow this process's CPU count; it stays below the pool
+        // so that reads of layer status and ingest always find a connection.
         _renderConcurrency = Math.Clamp(
-            configuration.GetValue("GEO_TILE_RENDER_CONCURRENCY", Math.Min(Environment.ProcessorCount, Math.Max(1, poolSize / 2))),
-            1, Math.Max(1, poolSize - 2));
+            configuration.GetValue("GEO_TILE_RENDER_CONCURRENCY", DefaultRenderConcurrency),
+            1, Math.Max(1, builder.MaxPoolSize - 2));
         _renderSlots = new SemaphoreSlim(_renderConcurrency);
     }
 
@@ -282,7 +284,7 @@ public sealed class LayerStore : IDisposable
         InFlightRender flight;
         lock (_rendering)
         {
-            if (!_rendering.TryGetValue(cacheKey, out flight!) || flight.Cancellation.IsCancellationRequested)
+            if (!_rendering.TryGetValue(cacheKey, out flight!) || flight.Abandoned)
             {
                 flight = new InFlightRender(new CancellationTokenSource());
                 flight.Task = RenderAndCacheAsync(cacheKey, flight, render);
@@ -296,11 +298,15 @@ public sealed class LayerStore : IDisposable
         }
         finally
         {
+            var abandon = false;
             lock (_rendering)
             {
                 if (--flight.Waiters == 0 && !flight.Task.IsCompleted)
-                    flight.Cancellation.Cancel();
+                    abandon = flight.Abandoned = true;
             }
+            // Cancelled outside the lock: the flag already keeps new callers off this render, and Cancel runs callbacks.
+            if (abandon)
+                flight.Cancellation.Cancel();
         }
     }
 

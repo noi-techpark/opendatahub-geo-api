@@ -285,7 +285,7 @@ Vector tiles use **grid clustering**: one `GROUP BY` over the cells of a grid la
 - A cluster sits at the mean position of its members; a cell with one point returns that point unchanged. A MultiPoint is reduced to its centroid. The per-cell count and position come from an aggregate that never reads the properties; cells of up to 10 points are aggregated once more, directly from the points, for `members` and `data`. Output is ordered by `id`, so equal requests list their features in the same order.
 - Content-type tiles no longer merge markers closer than 12 px before the grid: points merge only inside a grid cell, or when their coordinates are identical above `clustermaxzoom`.
 - Zoom levels above `clustermaxzoom` (default 16) are not clustered; only points with identical coordinates stay merged.
-- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version and the settings that shape the tile; concurrent identical requests share one render, which is cancelled when the last caller leaves; `GEO_TILE_RENDER_CONCURRENCY` caps the renders querying the database at once.
+- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version and the settings that shape the tile; concurrent identical requests share one render, which is cancelled when the last caller leaves; `GEO_TILE_RENDER_CONCURRENCY` (default 8) caps the renders querying the database at once; tile connections use `jit=off` (see DOCUMENTATION.md for the PgBouncer caveat).
 
 **Cluster feature properties:**
 
