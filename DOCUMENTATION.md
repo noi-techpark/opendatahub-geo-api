@@ -278,8 +278,10 @@ Generic layers load geometry from a GeoJSONSeq request body into geo-api's own P
 | `DELETE` | `/api/layers/{key}` | Cancel an ingest and remove the layer and all its features; returns `204`, including for an unknown key |
 | `GET` | `/api/tiles/layer/{key}/{z}/{x}/{y}.pbf` | Fetch a multi-layer MVT from the active version; returns `204` when empty or no version is active |
 | `GET` | `/api/tiles/layers/{z}/{x}/{y}.pbf?keys={key},{key}` | Fetch one MVT merging the active versions of up to 100 keys; returns `204` when no key has features in the tile |
+| `GET` | `/api/tiles/layer/{key}/filters` | The filterable attributes of the active version with their value counts; `404` for an unknown key |
+| `GET` | `/api/tiles/layers/filters?keys={key},{key}` | The filterable attributes of several keys merged, as the merged tile applies them |
 
-`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, a missing or invalid `version`, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
+`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`; writes are disabled when the token is unset. Invalid keys, a missing or invalid `version`, an invalid `filters` declaration, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
 
 ### Ingest request
 
@@ -313,6 +315,41 @@ The request is answered once the whole body has been written to a spool file on 
 
 The body limit applies to this endpoint only (Kestrel's per-request `MaxRequestBodySize`); every other endpoint keeps the server default. Clients streaming large layers must use a request timeout long enough to upload the whole body; a reverse proxy in front of geo-api must allow the same body size and not buffer the request.
 
+### Layer filters
+
+An ingest may declare which properties of its features a map can filter on, with the query parameter `filters`:
+
+```http
+POST /api/layers/sta-public-transport.gtfs-static?version=snapshot-123&filters=route_short_name:enum:shapes,wheelchair_boarding:enum:stops
+```
+
+`filters` is a comma-separated list of `name:type[:layer]`. `name` is a property (`[A-Za-z0-9_]`, at most 64 characters); `type` is `bool` (values `true` and `false`) or `enum` (any value); `layer` limits the attribute to the features of one MVT layer, and an entry without it covers every layer of the version. Repeat an entry for several layers. At most 32 entries, 16 names and 4,096 characters; one name has one type; `layer` itself cannot be declared, since it names the MVT layer and is not stored as a property. A malformed list is a `400` before the body is read. The declaration travels in the URL rather than in the body so that the body stays plain GeoJSONSeq and is checked before any byte is spooled.
+
+The declaration belongs to the version: it is stored with the loading request and becomes the active one when the version is published. In the same transaction geo-api counts, for every declared attribute, the features of its layers per value of the property (as text: `true`/`false` for a boolean, a number as written); a feature without the property is not counted. A version loaded without `filters`, and every layer loaded before filters existed, has none.
+
+```http
+GET /api/tiles/layer/timeseries.parking/filters
+```
+
+```json
+{"filters":[
+  {"name":"active","type":"bool","values":[{"value":"true","count":812},{"value":"false","count":40}],"other":0},
+  {"name":"origin","type":"enum","values":[{"value":"A22","count":610},{"value":"FAMAS","count":242}],"other":0}
+]}
+```
+
+Attributes are listed by name, values most frequent first (equal counts by value in byte order), at most 200; `other` counts the features of the further values, of values longer than 256 characters and, for `bool`, of values that are not `true` or `false`. The ranking runs in the database at publication, so only the listed values leave it. `GET /api/tiles/layers/filters?keys=…` merges the filters of several keys: counts of the same name and value add up, the 200 most frequent are kept, and an attribute is `bool` only when every key declaring it says so. Once any key has `other` above 0, the merged counts are lower bounds: a value outside one key's 200 is missing from its sum. Both reads are public and sit under `/api/tiles/` like the tiles.
+
+The tile endpoints, single and merged, take `filter`:
+
+```http
+GET /api/tiles/layer/timeseries.parking/10/544/362.pbf?filter=origin%3AA22%7CFAMAS%3Bactive%3Atrue
+```
+
+`filter` is `name:value|value;name:value` (here `origin:A22|FAMAS;active:true`): the values of one name are alternatives, clauses of different names must all hold. Inside a value, `\` escapes `\`, `|`, `;` and `:` (`origin:B\:2` is the value `B:2`); any other escape is a `400`. The parameter is percent-encoded as any query value. A clause applies to the features of the layers whose version declared the name; features of other layers, or of keys that do not declare it, are not filtered by it. A name that no requested version declares, a value other than `true`/`false` for a `bool`, a repeated name, more than 16 clauses, more than 100 values in a clause, more than 4,096 characters or a control character are a `400`. A value nobody has is accepted (an `enum` takes any value) and gives a tile without the features it narrows; such tiles are cached like any other, within `GEO_TILE_CACHE_MAX_BYTES`.
+
+The filter is part of the query that selects the tile's features, before the grid clustering, so `count`, `counts` and `members` only see the features that pass. It is a JSONB expression (`props ->> name = ANY(values)`) evaluated on the rows the GiST index finds in the tile, so it adds no index and narrows everything after it: on 25,000 points spread over two degrees, a zoom 6 tile that renders 14,250 points in 85 ms renders the 722 of two `origin` values in 12 ms, and zoom 12 tiles stay under 3 ms with or without a filter. Counting at publication is one grouped scan per version: on 250,000 points with three declared attributes (one of 5,000 distinct values) the swap takes 750 ms instead of 285 ms. The filter, in a canonical form (clauses by name, values sorted and deduplicated), is part of the tile cache key.
+
 ### Layer status and version swaps
 
 ```json
@@ -345,6 +382,7 @@ GET /api/tiles/layer/sta-public-transport.gtfs-static/14/8708/5795.pbf?operation
 | `clustermaxzoom` | int | `16` | 0 to 24, as for type-based tiles |
 | `displaytracksonzoomlevel` | int | `12` | Minimum zoom for lines/polygons in `pointsandtracks`; `tracks` renders them from zoom 0 |
 | `jsonselector` | string | — | Comma-separated property paths; supports dot and bracket notation, e.g. `name,Mapping['provider.example'].id` |
+| `filter` | string | — | Keep only features whose declared attributes have the given values, before clustering; see [Layer filters](#layer-filters) |
 
 Tile coordinates use zoom 0–22. `displaytracksonzoomlevel` also accepts 0–22. Points and multipoints are clustered; lines and polygons use the existing `ST_Simplify` zoom tolerances. A line/polygon does not create an additional point marker. Clustering is isolated per MVT layer, with the existing `count`, `cluster`, and `members` properties. Each feature has its original `id`; `data` contains the selected properties as JSON text, or its `name` (falling back to `Shortname`) without a selector.
 
@@ -367,6 +405,7 @@ One tile over several keys, for a client that shows the layers of several keys a
 | `clustermaxzoom` | int | `16` | As for single-key layer tiles |
 | `displaytracksonzoomlevel` | int | `12` | As for single-key layer tiles |
 | `jsonselector` | string | — | As for single-key layer tiles, applied to the features of every key and to cluster `members` |
+| `filter` | string | — | As for single-key layer tiles; a name must be declared by at least one key, and narrows only the keys and layers that declare it |
 
 - Features of every key are merged per layer name: the tile holds exactly one MVT layer per distinct name (MVT forbids repeated names), so points of different keys cluster together.
 - Every feature carries the properties of the single-key endpoint plus `key`, its layer key. A cluster's `key` is the sorted, comma-separated list of the distinct keys of its members (a single key when they all share one); each entry of its `members` (clusters of up to 10 points) is `{"id", "key", "data"}`. IDs are unique only within a key, so `id` together with `key` identifies a feature.
@@ -387,6 +426,6 @@ Use `PG_CONNECTION` for geo-api's own database, or the standard .NET `Connection
 | `GEO_INGEST_MAX_BODY_BYTES` | `2147483648` (2 GiB) | Largest accepted ingest body |
 | `GEO_INGEST_SPOOL_DIR` | `<temp>/geo-api-ingest` | Directory for spooled ingest bodies; needs free space for the largest concurrent uploads and must be writable by the service user | The database user needs permission to enable PostGIS and create tables/indexes on first startup.
 
-`VectorTilesApi/Migrations/001_layers.sql` is embedded in the service and applied at startup inside a transaction with an advisory lock. It is idempotent and creates `layer`, `layer_feature`, the version/layer/ID primary key and a GiST geometry index. There is no separate migration command. Startup requires a reachable database.
+The scripts in `VectorTilesApi/Migrations/` are embedded in the service and applied in name order at startup inside one transaction with an advisory lock; each is recorded in `layer_migration` and never runs again, so a restart takes no table lock (even `ADD COLUMN IF NOT EXISTS` would take an exclusive one). The cleanup of interrupted loads runs after that transaction commits. A database migrated before `layer_migration` existed runs `001_layers.sql` once more, which is idempotent: `001_layers.sql` creates `layer`, `layer_feature`, the version/layer/ID primary key and a GiST geometry index; `002_layer_filters.sql` adds the filter declaration and value counts to `layer`, empty for existing layers. There is no separate migration command. Startup requires a reachable database.
 
 The root `Dockerfile` (also available at `VectorTilesApi/Dockerfile` for existing build configurations) builds with the .NET 9 SDK and runs on the .NET 9 ASP.NET runtime as the runtime image's unprivileged user. It exposes port `8090` through `ASPNETCORE_URLS=http://+:8090`; deployments can override this environment variable.

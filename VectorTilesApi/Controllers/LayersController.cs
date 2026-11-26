@@ -29,7 +29,8 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized, "application/problem+json")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status413PayloadTooLarge, "application/problem+json")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status415UnsupportedMediaType, "application/problem+json")]
-    public async Task<IActionResult> Post(string key, [FromQuery] string? version, CancellationToken cancellationToken)
+    public async Task<IActionResult> Post(string key, [FromQuery] string? version, [FromQuery] string? filters,
+        CancellationToken cancellationToken)
     {
         if (!IsAuthorized())
             return Unauthorized();
@@ -38,6 +39,9 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         if (string.IsNullOrWhiteSpace(version) || version.Length > MaxVersionLength || version.Any(char.IsControl))
             return Problem(statusCode: StatusCodes.Status400BadRequest,
                 detail: $"version must be a non-empty query parameter of at most {MaxVersionLength} printable characters.");
+        var (declarations, filtersError) = LayerFilterDeclarations.Parse(filters);
+        if (declarations == null)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: filtersError);
         if (!IsGeoJsonSeq(Request.ContentType))
             return Problem(statusCode: StatusCodes.Status415UnsupportedMediaType,
                 detail: $"Content-Type must be {GeoJsonSeqMediaType} (UTF-8).");
@@ -61,7 +65,7 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         {
             return BodyTooLarge();
         }
-        var status = await ingest.IngestAsync(key, version, path, cancellationToken);
+        var status = await ingest.IngestAsync(key, version, path, declarations, cancellationToken);
         return AcceptedAtAction(nameof(Get), new { key }, status);
     }
 

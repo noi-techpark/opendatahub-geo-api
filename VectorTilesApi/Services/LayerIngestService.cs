@@ -25,7 +25,8 @@ public sealed class LayerIngestService(LayerStore store, LayerSpool spool, ILogg
     }
 
     /// <summary>Takes ownership of the spool file: it is deleted after the load, or here if the load is never queued.</summary>
-    public async Task<LayerStatus> IngestAsync(string key, string version, string spoolPath, CancellationToken cancellationToken)
+    public async Task<LayerStatus> IngestAsync(string key, string version, string spoolPath,
+        IReadOnlyList<LayerFilterDeclaration> filters, CancellationToken cancellationToken)
     {
         try
         {
@@ -44,7 +45,7 @@ public sealed class LayerIngestService(LayerStore store, LayerSpool spool, ILogg
             {
                 if (!_accepting)
                     throw new InvalidOperationException("Layer ingest is shutting down.");
-                status = await store.BeginAsync(key, version, load.Id, cancellationToken);
+                status = await store.BeginAsync(key, version, load.Id, filters, cancellationToken);
             }
             catch
             {

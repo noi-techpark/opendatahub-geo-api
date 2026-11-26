@@ -38,7 +38,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
     {
         var store = factory.Services.GetRequiredService<LayerStore>();
         var request = Guid.NewGuid();
-        await store.BeginAsync(key, "v1", request, default);
+        await store.BeginAsync(key, "v1", request, [], default);
         Assert.True(await store.AppendAsync(key, "v1", request, await ParseAsync(string.Join("\n", features)), default));
         Assert.True(await store.PublishAsync(key, request, default));
     }
@@ -139,7 +139,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
         await LoadAsync(known, Point("a1", "stops"));
         var store = factory.Services.GetRequiredService<LayerStore>();
         var request = Guid.NewGuid();
-        await store.BeginAsync(loading, "v1", request, default);
+        await store.BeginAsync(loading, "v1", request, [], default);
         Assert.True(await store.AppendAsync(loading, "v1", request, await ParseAsync(Point("partial", "stops")), default));
 
         var layers = await MergedAsync($"{Key()},{loading},{known},{known}");

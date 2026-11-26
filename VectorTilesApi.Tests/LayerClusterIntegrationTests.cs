@@ -57,7 +57,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
     {
         var store = factory.Services.GetRequiredService<LayerStore>();
         var request = Guid.NewGuid();
-        await store.BeginAsync(key, "v1", request, default);
+        await store.BeginAsync(key, "v1", request, [], default);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(string.Join("\n", features)));
         var parsed = new List<LayerFeature>();
         await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream))
@@ -516,7 +516,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         Assert.Equal(renders, store.TileRenders);
 
         var request = Guid.NewGuid();
-        await store.BeginAsync(key, "v2", request, default);
+        await store.BeginAsync(key, "v2", request, [], default);
         Assert.Equal(1, Total(await AnyTileAsync(path)));
         Assert.True(await store.AppendAsync(key, "v2", request,
             [await ParsedAsync(Point("two", lon + 0.001, lat)), await ParsedAsync(Point("three", lon + 0.002, lat))], default));
@@ -538,7 +538,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         var (lon, lat) = WorldPosition(14, 8708.5, 5795.5);
         var store = factory.Services.GetRequiredService<LayerStore>();
         var request = Guid.NewGuid();
-        await store.BeginAsync(key, "v1", request, default);
+        await store.BeginAsync(key, "v1", request, [], default);
         var path = $"/api/tiles/layers/14/8708/5795.pbf?keys={key}";
 
         Assert.Empty(await AnyTileAsync(path));
@@ -565,7 +565,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         using var store = NewStore(0);
 
         for (var i = 0; i < 3; i++)
-            Assert.NotEmpty(await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default));
+            Assert.NotEmpty(await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, null, default));
 
         Assert.Equal(3, store.TileRenders);
         Assert.Equal((0, 0), store.TileCacheUsage);
@@ -578,13 +578,13 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         await LoadAsync(key, SpreadPoints("p", 400, 22));
         using var store = NewStore(60, 20_000);
 
-        var tile = await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default);
+        var tile = await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, null, default);
         var (entries, bytes) = store.TileCacheUsage;
         Assert.Equal(1, entries);
         Assert.True(bytes >= tile.Length + 2 * 64, $"{bytes} bytes for a tile of {tile.Length}");
 
         for (var radius = 10; radius <= 200; radius += 5)
-            await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, new ClusterOptions(radius), default);
+            await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, new ClusterOptions(radius), null, default);
         Assert.InRange(store.TileCacheUsage.Bytes, 1, 20_000);
         Assert.True(store.TileCacheUsage.Entries < 20);
     }
@@ -597,7 +597,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         using var store = NewStore(60);
 
         Task<byte[]> Get(int track, ClusterOptions? options, AllowedOperationMode mode = AllowedOperationMode.points) =>
-            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, mode, true, track, options, default);
+            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, mode, true, track, options, null, default);
         await Get(12, null);
         await Get(3, null);
         await Get(12, new ClusterOptions(50, 20));
@@ -620,7 +620,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         using var store = NewStore(60);
 
         var tiles = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
-            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default)));
+            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, null, default)));
 
         Assert.Equal(1, store.TileRenders);
         Assert.All(tiles, tile => Assert.Equal(tiles[0], tile));
@@ -635,8 +635,8 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         using var store = NewStore(60);
         using var cancel = new CancellationTokenSource();
 
-        var cancelled = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, cancel.Token);
-        var other = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default);
+        var cancelled = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, null, cancel.Token);
+        var other = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, null, default);
         cancel.CancelAfter(1);
 
         Assert.NotEmpty(await other);
@@ -717,7 +717,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         using var store = NewStore(0);
 
         async Task<byte[]> Render() => await store.GetMergedTileAsync([first, second], SpreadZoom, SpreadX, SpreadY, null,
-            AllowedOperationMode.points, true, 12, new ClusterOptions(20), default);
+            AllowedOperationMode.points, true, 12, new ClusterOptions(20), null, default);
         var once = await Render();
 
         Assert.Equal(once, await Render());
@@ -779,7 +779,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         }).Build());
 
         Task<byte[]> Get(string selector, CancellationToken token) => store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY,
-            selector, AllowedOperationMode.points, true, 12, null, token);
+            selector, AllowedOperationMode.points, true, 12, null, null, token);
 
         using var first = new CancellationTokenSource();
         using var second = new CancellationTokenSource();
@@ -834,7 +834,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         }).Build());
 
         var tiles = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY,
-            "name" + new string('x', i), AllowedOperationMode.points, true, 12, null, default)));
+            "name" + new string('x', i), AllowedOperationMode.points, true, 12, null, null, default)));
 
         Assert.All(tiles, tile => Assert.NotEmpty(tile));
         Assert.Equal(8, store.TileRenders);
