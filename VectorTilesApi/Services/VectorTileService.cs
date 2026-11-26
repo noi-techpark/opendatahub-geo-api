@@ -280,10 +280,7 @@ public partial class VectorTileService : IVectorTileService
             {jsonselectorquery},
             {geometrycentercolumn} AS geom
         FROM {tableName}, bounds
-        WHERE ST_Intersects(
-            {geometrycentercolumn},
-            bounds.geom
-        ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
+        WHERE {PointInTile(geometrycentercolumn, clusterpoints)}{sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
     ),
 
     {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey, clusterOptions)},
@@ -343,7 +340,8 @@ return $@"
     WITH bounds AS (
         SELECT
             ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857) AS geom_3857,
-            ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326) AS geom
+            ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326) AS geom,
+            {SearchGeom} AS search_geom
     ),
     {pointsCte},
     {tracksCte}
@@ -385,7 +383,8 @@ return $@"
         return $@"
         WITH bounds AS (
             SELECT
-                ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326) AS geom
+                ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326) AS geom,
+                {SearchGeom} AS search_geom
         ),
 
         points AS (
@@ -394,10 +393,7 @@ return $@"
                 {jsonselectorquery},
                 {geometrycentercolumn} AS geom
             FROM {tableName}, bounds
-            WHERE ST_Intersects(
-                {geometrycentercolumn},
-                bounds.geom
-            ){sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
+            WHERE {PointInTile(geometrycentercolumn, clusterpoints)}{sourcequery}{tagquery}{idlistquery}{additionalwhereclause}{pointLimit}
         ),
 
         {CreatePointClusterCtes(clusterpoints, jsonselectorquerycluster, withKey, clusterOptions)},
@@ -435,13 +431,32 @@ return $@"
             ELSE NULL
         END";
 
+    // The search box is a hair wider than the tile so that no point on a tile edge is lost to rounding; which
+    // tile owns a point is decided by its grid cell, not by this box.
+    private const string SearchGeom =
+        "ST_Transform(ST_Expand(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), (@xmax - @xmin) * 0.000001), 4326)";
+
+    // Clustering decides ownership by cell afterwards; the bounding box test lets a MultiPoint reach the tile
+    // that holds its centroid even when none of its parts do.
+    private static string PointInTile(string geometrycentercolumn, bool clusterpoints) => clusterpoints
+        ? $"{geometrycentercolumn} && bounds.search_geom"
+        : $"ST_Intersects({geometrycentercolumn}, bounds.geom)";
+
+    private const string WebMercatorHalfWorld = "20037508.342789244";
+
     /// <summary>
     /// Creates the clustered CTE from the points CTE (id, data, geom).
     /// Up to <see cref="ClusterOptions.MaxZoom"/> every point falls into a cell of a grid laid over the
-    /// tile (a whole number of cells per tile edge, so neighbouring tiles agree) and one pass groups by
-    /// cell. Above it only points with identical coordinates are merged, since zooming in can never
-    /// separate them. A cluster sits at the mean position of its members.
-    /// Without clustering every point is returned on its own.
+    /// world (a whole number of cells per tile edge, so neighbouring tiles agree). Above it only points with
+    /// identical coordinates share a cell, since zooming in can never separate them. A tile keeps only the
+    /// points whose cell lies in it, so a point on a shared edge is counted by exactly one tile.
+    /// The owned points are materialised once. One hash aggregate per cell (and key) yields the count, the mean
+    /// position and the keys without touching `data`; only cells of up to <see cref="MaxClusterMembers"/> points
+    /// are read again for `data` and `members`, so no sort ever carries the properties of every point.
+    /// The OFFSET 0 barriers make PostgreSQL evaluate the centroid and the grid coordinates once per point instead
+    /// of once per use, and the COALESCE keeps the small-cell test a hashed subplan: with the planner's row
+    /// estimates for these CTEs a semi-join degrades to a nested loop over every point.
+    /// A MultiPoint is reduced to its centroid. Without clustering every point is returned on its own.
     /// </summary>
     private static string CreatePointClusterCtes(bool clusterpoints, string jsonselectorquerycluster, bool withKey,
         ClusterOptions options)
@@ -459,75 +474,84 @@ return $@"
 
         var cells = options.CellsPerTile.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var maxZoom = options.MaxZoom.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Per cell and key first, so the mean and the key list come from tiny rows and no aggregate holds an array
+        // of keys or of properties.
+        var grouped = withKey ? @"per_key AS (
+        SELECT cell_x, cell_y, key, MIN(id) AS id, COUNT(*) AS n, SUM(lon) AS sum_lon, SUM(lat) AS sum_lat
+        FROM owned
+        GROUP BY cell_x, cell_y, key
+    ),
+
+    grouped AS (
+        SELECT
+            cell_x, cell_y,
+            MIN(id) AS id,
+            SUM(n)::bigint AS count,
+            string_agg(key, ',' ORDER BY key COLLATE ""C"") AS key,
+            '{' || string_agg(to_json(key)::text || ':' || n, ',' ORDER BY key COLLATE ""C"") || '}' AS counts,
+            ST_SetSRID(ST_MakePoint(SUM(sum_lon) / SUM(n), SUM(sum_lat) / SUM(n)), 4326) AS geom
+        FROM per_key
+        GROUP BY cell_x, cell_y
+    )" : @"grouped AS (
+        SELECT
+            cell_x, cell_y,
+            MIN(id) AS id,
+            COUNT(*) AS count,
+            ST_SetSRID(ST_MakePoint(AVG(lon), AVG(lat)), 4326) AS geom
+        FROM owned
+        GROUP BY cell_x, cell_y
+    )";
 
         return $@"
     located AS (
         SELECT
-            p.id,{Key(" p.key,")} p.data, p.geom, c.lon, c.lat,
-            power(2.0::float8, @zoom) * {cells} AS cells_per_axis,
-            sin(radians(LEAST(GREATEST(c.lat, -85.0511287798), 85.0511287798))) AS sin_lat
+            p.id,{Key(" p.key,")} p.data, ST_X(c.centroid) AS lon, ST_Y(c.centroid) AS lat
         FROM points p
-        CROSS JOIN LATERAL (
-            SELECT ST_X(ST_Centroid(p.geom)) AS lon, ST_Y(ST_Centroid(p.geom)) AS lat
-        ) c
+        CROSS JOIN LATERAL (SELECT ST_Centroid(p.geom) AS centroid OFFSET 0) c
+        OFFSET 0
     ),
 
-    cells AS (
+    gridded AS (
         SELECT
             loc.*,
-            CASE WHEN @zoom <= {maxZoom}
-                THEN floor((loc.lon + 180.0) / 360.0 * loc.cells_per_axis)
-                ELSE loc.lon
-            END AS cell_x,
-            CASE WHEN @zoom <= {maxZoom}
-                THEN floor((0.5 - ln((1 + loc.sin_lat) / (1 - loc.sin_lat)) / (4 * pi())) * loc.cells_per_axis)
-                ELSE loc.lat
-            END AS cell_y
+            floor((loc.lon + 180.0) / 360.0 * power(2.0::float8, @zoom) * {cells}) AS grid_x,
+            floor((0.5 - ln((1 + sin(radians(LEAST(GREATEST(loc.lat, -85.0511287798), 85.0511287798)))) /
+                (1 - sin(radians(LEAST(GREATEST(loc.lat, -85.0511287798), 85.0511287798))))) / (4 * pi())) *
+                power(2.0::float8, @zoom) * {cells}) AS grid_y
         FROM located loc
+        OFFSET 0
     ),
 
-    sized AS (
+    owned AS MATERIALIZED (
         SELECT
-            s.id,{Key(" s.key,")} s.lon, s.lat, s.cell_x, s.cell_y, s.cell_count,
-            s.data AS member_data,
-            CASE WHEN s.cell_count = 1 THEN s.data END AS data
-        FROM (
-            SELECT cells.*, COUNT(*) OVER (PARTITION BY cell_x, cell_y) AS cell_count
-            FROM cells
-        ) s
+            g.id,{Key(" g.key,")} g.data, g.lon, g.lat,
+            CASE WHEN @zoom <= {maxZoom} THEN g.grid_x ELSE g.lon END AS cell_x,
+            CASE WHEN @zoom <= {maxZoom} THEN g.grid_y ELSE g.lat END AS cell_y
+        FROM gridded g
+        WHERE floor(g.grid_x / {cells}) = round((@xmin + {WebMercatorHalfWorld}) / (@xmax - @xmin))
+            AND floor(g.grid_y / {cells}) = round(({WebMercatorHalfWorld} - @ymax) / (@xmax - @xmin))
     ),
 
-    {(withKey ? "grouped" : "clustered")} AS (
-        SELECT
-            cell_x, cell_y,
-            MIN(id) AS id,
-            CASE WHEN COUNT(*) = 1
-                THEN {jsonselectorquerycluster}
-                ELSE NULL
-            END AS data,
-            COUNT(*) AS count,
-            (jsonb_agg(jsonb_build_object('id', id, {Key("'key', key, ")}'data', member_data) ORDER BY id{Key(", key")})
-                FILTER (WHERE cell_count BETWEEN 2 AND {MaxClusterMembers}))::text AS members,{Key(@"
-            array_agg(key) AS key_list,")}
-            ST_SetSRID(ST_MakePoint(AVG(lon), AVG(lat)), 4326) AS geom
-        FROM sized
-        GROUP BY cell_x, cell_y
-    ){CreateKeyCountsCte(withKey)}";
-    }
+    {grouped},
 
-    // `key` and `counts` of a cluster come from the keys of its members; a single point needs no aggregation.
-    private static string CreateKeyCountsCte(bool withKey) => !withKey ? "" : @",
+    small AS (
+        SELECT
+            o.cell_x, o.cell_y,
+            CASE WHEN COUNT(*) = 1 THEN {jsonselectorquerycluster} END AS data,
+            CASE WHEN COUNT(*) > 1
+                THEN jsonb_agg(jsonb_build_object('id', o.id, {Key("'key', o.key, ")}'data', o.data) ORDER BY o.id{Key(", o.key")})::text
+            END AS members
+        FROM owned o
+        WHERE COALESCE((o.cell_x, o.cell_y) IN (SELECT cell_x, cell_y FROM grouped WHERE count <= {MaxClusterMembers}), false)
+        GROUP BY o.cell_x, o.cell_y
+    ),
 
     clustered AS (
-        SELECT g.id, g.data, g.count, g.members, COALESCE(k.key, g.key_list[1]) AS key, k.counts, g.geom
+        SELECT g.id, s.data, g.count, s.members,{Key(" g.key, CASE WHEN g.count > 1 THEN g.counts END AS counts,")} g.geom
         FROM grouped g
-        LEFT JOIN LATERAL (
-            SELECT string_agg(per_key.key, ',' ORDER BY per_key.key) AS key,
-                '{' || string_agg(to_json(per_key.key)::text || ':' || per_key.n, ',' ORDER BY per_key.key) || '}' AS counts
-            FROM (SELECT key, COUNT(*) AS n FROM unnest(g.key_list) AS key GROUP BY key) per_key
-            WHERE g.count > 1
-        ) k ON true
+        LEFT JOIN small s USING (cell_x, cell_y)
     )";
+    }
 
     /// <summary>
     /// Calculate Web Mercator bounds for a tile

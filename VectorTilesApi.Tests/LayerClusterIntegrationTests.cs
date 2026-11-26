@@ -5,6 +5,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
@@ -405,5 +406,278 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
             using var response = await client.GetAsync(path);
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         }
+    }
+
+    private async Task<List<Dictionary<string, object?>>> AnyTileAsync(string path)
+    {
+        using var response = await factory.CreateClient().GetAsync(path);
+        if (response.StatusCode == HttpStatusCode.NoContent)
+            return [];
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return MvtReader.ReadLayers(await response.Content.ReadAsByteArrayAsync()).GetValueOrDefault("points") ?? [];
+    }
+
+    private LayerStore NewStore(int cacheSeconds, long maxBytes = 64L * 1024 * 1024) => new(new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["PG_CONNECTION"] = factory.ConnectionString,
+            ["GEO_TILE_CACHE_SECONDS"] = cacheSeconds.ToString(),
+            ["GEO_TILE_CACHE_MAX_BYTES"] = maxBytes.ToString()
+        }).Build());
+
+    [Theory]
+    [InlineData(14, 8708, 5795)]
+    [InlineData(17, 69664, 46360)]
+    [InlineData(10, 544, 362)]
+    public async Task APointOnATileEdgeIsCountedByExactlyOneTile(int z, int x, int y)
+    {
+        var edgeLon = WorldPosition(z, x + 1, y).Lon;
+        var edgeLat = WorldPosition(z, x, y + 1).Lat;
+        var points = new List<string> { Point("corner", edgeLon, edgeLat), Point("corner-twin", edgeLon, edgeLat) };
+        foreach (var f in new[] { 0.1, 0.3, 0.5, 0.7, 0.9 })
+        {
+            points.Add(Point($"v{f}", edgeLon, WorldPosition(z, x, y + f).Lat));
+            points.Add(Point($"h{f}", WorldPosition(z, x + f, y).Lon, edgeLat));
+        }
+        var key = Key();
+        var other = Key();
+        await LoadAsync(key, points);
+        await LoadAsync(other, [Point("o", edgeLon, WorldPosition(z, x, y + 0.5).Lat)]);
+
+        foreach (var query in new[] { "", "clusterradius=10", "clusterradius=200", "clustermaxzoom=9", "clustermaxzoom=24" })
+        {
+            var single = 0L;
+            var merged = 0L;
+            foreach (var (dx, dy) in new[] { (0, 0), (1, 0), (0, 1), (1, 1) })
+            {
+                single += Total(await AnyTileAsync($"/api/tiles/layer/{key}/{z}/{x + dx}/{y + dy}.pbf?{query}"));
+                merged += Total(await AnyTileAsync($"/api/tiles/layers/{z}/{x + dx}/{y + dy}.pbf?keys={key},{other}&{query}"));
+            }
+            Assert.Equal(points.Count, single);
+            Assert.Equal(points.Count + 1, merged);
+        }
+    }
+
+    private static string MultiPoint(string id, params (double Lon, double Lat)[] parts) => JsonSerializer.Serialize(new
+    {
+        type = "Feature", id, properties = new { layer = "points", name = id },
+        geometry = new { type = "MultiPoint", coordinates = parts.Select(p => new[] { p.Lon, p.Lat }).ToArray() }
+    });
+
+    [Fact]
+    public async Task AMultiPointIsOneClusterMemberAtItsCentroid()
+    {
+        var first = WorldPosition(14, 8708.2, 5795.3);
+        var last = WorldPosition(14, 8708.4, 5795.5);
+        var near = WorldPosition(14, 8708.3001, 5795.4);
+        var key = Key();
+        await LoadAsync(key, [MultiPoint("m", first, last), Point("p", near.Lon, near.Lat)]);
+
+        var cluster = Assert.Single(await SingleAsync(key, 14, 8708, 5795));
+        Assert.Equal(2, Count(cluster));
+        var merged = Assert.Single(await MergedAsync(key, 14, 8708, 5795));
+        Assert.Equal(new Dictionary<string, long> { [key] = 2 }, CountsOf(merged));
+
+        var alone = await SingleAsync(key, 14, 8708, 5795, "clustermaxzoom=13");
+        Assert.Equal(2, alone.Count);
+        var centroid = Assert.Single(alone, f => (string)f["data"]! == "m");
+        Assert.InRange((long)centroid["$x"]! - 0.3 * 4096, -2, 2);
+        Assert.InRange((long)centroid["$y"]! - 0.4 * 4096, -2, 2);
+    }
+
+    [Fact]
+    public async Task AMultiPointBelongsToTheTileOfItsCentroidEvenWhenNoPartIsThere()
+    {
+        var (z, x, y) = (14, 8708, 5795);
+        var first = WorldPosition(z, x + 0.9, y + 0.5);
+        var last = WorldPosition(z, x + 2.4, y + 0.5);
+        var key = Key();
+        await LoadAsync(key, [MultiPoint("m", first, last)]);
+
+        var counts = new List<long>();
+        foreach (var dx in new[] { -1, 0, 1, 2, 3 })
+            counts.Add(Total(await AnyTileAsync($"/api/tiles/layer/{key}/{z}/{x + dx}/{y}.pbf")));
+
+        Assert.Equal(new long[] { 0, 0, 1, 0, 0 }, counts);
+    }
+
+    [Fact]
+    public async Task MergedTilesAreServedFromTheCacheUntilTheLayerChanges()
+    {
+        var key = Key();
+        var (lon, lat) = WorldPosition(14, 8708.5, 5795.5);
+        await LoadAsync(key, [Point("one", lon, lat)]);
+        var store = factory.Services.GetRequiredService<LayerStore>();
+        var path = $"/api/tiles/layers/14/8708/5795.pbf?keys={key}";
+
+        Assert.Equal(1, Total(await AnyTileAsync(path)));
+        var renders = store.TileRenders;
+        Assert.Equal(1, Total(await AnyTileAsync(path)));
+        Assert.Equal(renders, store.TileRenders);
+
+        var request = Guid.NewGuid();
+        await store.BeginAsync(key, "v2", request, default);
+        Assert.Equal(1, Total(await AnyTileAsync(path)));
+        Assert.True(await store.AppendAsync(key, "v2", request,
+            [await ParsedAsync(Point("two", lon + 0.001, lat)), await ParsedAsync(Point("three", lon + 0.002, lat))], default));
+        Assert.Equal(1, Total(await AnyTileAsync(path)));
+        Assert.True(await store.PublishAsync(key, request, default));
+        Assert.Equal(2, Total(await AnyTileAsync(path)));
+
+        await LoadAsync(key, [Point("a", lon, lat), Point("b", lon + 0.001, lat), Point("c", lon + 0.002, lat)]);
+        Assert.Equal(3, Total(await AnyTileAsync(path)));
+
+        await store.DeleteAsync(key, default);
+        Assert.Empty(await AnyTileAsync(path));
+    }
+
+    [Fact]
+    public async Task ATileOfAKeyThatIsStillLoadingForTheFirstTimeIsEmptyAndNotCached()
+    {
+        var key = Key();
+        var (lon, lat) = WorldPosition(14, 8708.5, 5795.5);
+        var store = factory.Services.GetRequiredService<LayerStore>();
+        var request = Guid.NewGuid();
+        await store.BeginAsync(key, "v1", request, default);
+        var path = $"/api/tiles/layers/14/8708/5795.pbf?keys={key}";
+
+        Assert.Empty(await AnyTileAsync(path));
+        Assert.True(await store.AppendAsync(key, "v1", request, [await ParsedAsync(Point("p", lon, lat))], default));
+        Assert.Empty(await AnyTileAsync(path));
+        Assert.True(await store.PublishAsync(key, request, default));
+
+        Assert.Equal(1, Total(await AnyTileAsync(path)));
+    }
+
+    private static async Task<LayerFeature> ParsedAsync(string feature)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(feature));
+        await foreach (var parsed in GeoJsonSequenceParser.ReadAsync(stream))
+            return parsed;
+        throw new InvalidOperationException("No feature parsed.");
+    }
+
+    [Fact]
+    public async Task WithTheCacheSwitchedOffEveryRequestRendersTheTile()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 50, 21));
+        using var store = NewStore(0);
+
+        for (var i = 0; i < 3; i++)
+            Assert.NotEmpty(await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default));
+
+        Assert.Equal(3, store.TileRenders);
+        Assert.Equal((0, 0), store.TileCacheUsage);
+    }
+
+    [Fact]
+    public async Task TheCacheHoldsNoMoreThanItsSizeLimitAndCountsKeysAndOverheadToo()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 400, 22));
+        using var store = NewStore(60, 20_000);
+
+        var tile = await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default);
+        var (entries, bytes) = store.TileCacheUsage;
+        Assert.Equal(1, entries);
+        Assert.True(bytes >= tile.Length + 2 * 64, $"{bytes} bytes for a tile of {tile.Length}");
+
+        for (var radius = 10; radius <= 200; radius += 5)
+            await store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, new ClusterOptions(radius), default);
+        Assert.InRange(store.TileCacheUsage.Bytes, 1, 20_000);
+        Assert.True(store.TileCacheUsage.Entries < 20);
+    }
+
+    [Fact]
+    public async Task EquivalentRequestsShareOneCacheEntry()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 100, 23));
+        using var store = NewStore(60);
+
+        Task<byte[]> Get(int track, ClusterOptions? options, AllowedOperationMode mode = AllowedOperationMode.points) =>
+            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, mode, true, track, options, default);
+        await Get(12, null);
+        await Get(3, null);
+        await Get(12, new ClusterOptions(50, 20));
+        await Get(12, new ClusterOptions(52));
+        Assert.Equal(1, store.TileRenders);
+
+        await Get(12, new ClusterOptions(200));
+        await Get(12, new ClusterOptions(50, SpreadZoom - 1));
+        Assert.Equal(3, store.TileRenders);
+        await Get(3, null, AllowedOperationMode.pointsandtracks);
+        await Get(4, null, AllowedOperationMode.pointsandtracks);
+        Assert.Equal(5, store.TileRenders);
+    }
+
+    [Fact]
+    public async Task ConcurrentMissesShareOneRender()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 20_000, 24));
+        using var store = NewStore(60);
+
+        var tiles = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+            store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default)));
+
+        Assert.Equal(1, store.TileRenders);
+        Assert.All(tiles, tile => Assert.Equal(tiles[0], tile));
+        Assert.NotEmpty(tiles[0]);
+    }
+
+    [Fact]
+    public async Task ACancelledCallerDoesNotFailTheOthersSharingItsRender()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 20_000, 25));
+        using var store = NewStore(60);
+        using var cancel = new CancellationTokenSource();
+
+        var cancelled = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, cancel.Token);
+        var other = store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY, null, AllowedOperationMode.points, true, 12, null, default);
+        cancel.CancelAfter(1);
+
+        Assert.NotEmpty(await other);
+        await Task.WhenAny(cancelled);
+    }
+
+    [Fact]
+    public async Task ManyLongKeysYieldCountsWithinTheDocumentedBound()
+    {
+        var (lon, lat) = WorldPosition(14, 8708.58, 5795.58);
+        var keys = Enumerable.Range(0, LayerKey.MaxListLength)
+            .Select(i => (Guid.NewGuid().ToString("N")[..10] + i.ToString("D3") + new string('k', LayerKey.MaxLength))[..LayerKey.MaxLength])
+            .ToList();
+        for (var i = 0; i < keys.Count; i++)
+            await LoadAsync(keys[i], Enumerable.Range(0, 3).Select(n => Point($"p{n}", lon + n * 0.00001, lat)));
+
+        var cluster = Assert.Single(await MergedAsync(string.Join(",", keys), 14, 8708, 5795));
+
+        var counts = CountsOf(cluster);
+        Assert.Equal(300, Count(cluster));
+        Assert.Equal(LayerKey.MaxListLength, counts.Count);
+        Assert.All(counts.Values, n => Assert.Equal(3, n));
+        var text = (string)cluster["counts"]!;
+        Assert.All(keys, k => Assert.Equal(LayerKey.MaxLength, k.Length));
+        Assert.Equal(LayerKey.MaxListLength * (LayerKey.MaxLength + 2 + 1 + 1) + (LayerKey.MaxListLength - 1) + 2, text.Length);
+        Assert.True(text.Length <= LayerKey.MaxCountsLength);
+        Assert.Equal(keys.Order(StringComparer.Ordinal), counts.Keys);
+        Assert.Equal(string.Join(",", keys.Order(StringComparer.Ordinal)), (string)cluster["key"]!);
+    }
+
+    [Fact]
+    public async Task KeysLongerThanTheLimitAreRejected()
+    {
+        var tooLong = new string('a', LayerKey.MaxLength + 1);
+        var client = factory.CreateClient();
+
+        using var merged = await client.GetAsync($"/api/tiles/layers/10/544/362.pbf?keys=ok,{tooLong}");
+        using var single = await client.GetAsync($"/api/tiles/layer/{tooLong}/10/544/362.pbf");
+
+        Assert.Equal(HttpStatusCode.BadRequest, merged.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, single.StatusCode);
+        Assert.True(LayerKey.IsValid(new string('a', LayerKey.MaxLength)));
     }
 }

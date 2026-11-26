@@ -41,7 +41,7 @@ public class LayerTileQueryTests
     {
         var query = VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12);
         Assert.Contains("@zoom <= 16", query);
-        Assert.Contains("* 6 AS cells_per_axis", query);
+        Assert.Contains("@zoom) * 6) AS grid_x", query);
         Assert.Equal(ClusterOptions.Default, new ClusterOptions());
     }
 
@@ -61,7 +61,7 @@ public class LayerTileQueryTests
         })
         {
             Assert.Contains($"@zoom <= {maxZoom}", query);
-            Assert.Contains($"* {cells} AS cells_per_axis", query);
+            Assert.Contains($"@zoom) * {cells}) AS grid_x", query);
         }
     }
 
@@ -112,9 +112,9 @@ public class LayerTileQueryTests
         Assert.Contains("l.key = ANY(@keys)", query);
         Assert.Contains("f.generation = l.active_id", query);
         Assert.Contains("f.layer = names.name", query);
-        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("array_agg(key) AS key_list"));
-        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("to_json(per_key.key)"));
-        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("'key', key"));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("per_key AS ("));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("to_json(key)"));
+        Assert.Equal(mode != AllowedOperationMode.tracks && cluster, query.Contains("'key', o.key"));
         Assert.Contains(" key,", query);
 
         var single = VectorTileService.CreateLayerTileQuery(null, mode, cluster, 12);

@@ -281,10 +281,11 @@ initialize with config
 
 Vector tiles use **grid clustering**: one `GROUP BY` over the cells of a grid laid over the tile (no pairwise distance search), so a tile of tens of thousands of points renders in well under a second.
 
-- A tile has `round(512 / (1.7 × clusterradius))` cells per edge (6 with the default radius of 50), aligned to the tile edges so neighbouring tiles agree.
-- A cluster sits at the mean position of its members; a cell with one point returns that point unchanged.
+- A tile has `round(512 / (1.7 × clusterradius))` cells per edge (6 with the default radius of 50), aligned to the tile edges so neighbouring tiles agree. A tile counts only the points whose cell lies in it, so a point on a shared edge is counted once.
+- A cluster sits at the mean position of its members; a cell with one point returns that point unchanged. A MultiPoint is reduced to its centroid. The per-cell count and position come from one hash aggregate that never reads the properties; only cells of up to 10 points are joined back for `members`.
+- Content-type tiles no longer merge markers closer than 12 px before the grid: points merge only inside a grid cell, or when their coordinates are identical above `clustermaxzoom`.
 - Zoom levels above `clustermaxzoom` (default 16) are not clustered; only points with identical coordinates stay merged.
-- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version.
+- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version and the settings that shape the tile; concurrent identical requests share one render.
 
 **Cluster feature properties:**
 

@@ -44,20 +44,31 @@ Reduces the number of vertices in a line/polygon based on zoom level. At low zoo
 
 ---
 
-### 4. Cluster points — grid cells + `AVG`
+### 4. Cluster points — grid cells, one hash aggregate
 
 ```sql
 floor((lon + 180) / 360 * 2^zoom * cells_per_tile)            -- cell column in the Web Mercator world grid
 floor((0.5 - ln((1 + sin(lat)) / (1 - sin(lat))) / 4π) * 2^zoom * cells_per_tile)   -- cell row
-GROUP BY cell_x, cell_y                                       -- one pass, one cluster per cell
+WHERE floor(cell_x / cells_per_tile) = tile_x AND floor(cell_y / cells_per_tile) = tile_y   -- the tile owns its cells
+GROUP BY cell_x, cell_y                                       -- count, mean position, keys: no `data` is read
 ST_MakePoint(AVG(lon), AVG(lat))                              -- the marker sits at the mean position of its members
 ```
 
-Up to `clustermaxzoom` (default 16) every point falls into a cell of a grid laid over the tile and one `GROUP BY` produces one cluster per cell, with `count`, `cluster = true`, the mean position of its members and, for up to 10 points, `members`. A cell holding one point returns that point unchanged. The grid has a whole number of cells per tile edge, so cell edges coincide with tile edges and neighbouring tiles cluster identically. Every point inside the tile is counted: the per-tile scan limit of the content-type tiles does not apply to clustered layer tiles.
+Up to `clustermaxzoom` (default 16) every point falls into a cell of a grid laid over the world, and the query works in three steps:
+
+1. **Own.** A tile keeps only the points whose cell lies in it (half-open: a cell belongs to exactly one tile). A point on a shared tile edge is therefore counted by one tile, never two, and the counts of adjacent tiles add up to the points. The scan box is a hair wider than the tile so that no edge point is lost to rounding.
+2. **Aggregate per cell.** One hash aggregate over the owned points yields, per cell, `count`, the mean position and, on the merged endpoint, the keys of the members. It does not carry `data`, so it needs no sort and its cost does not grow with the size of the properties.
+3. **Join back the small cells.** Only the cells of up to 10 points are joined back for `members` (and, for a cell of one point, `data`). Larger cells never touch their properties.
+
+A cell holding one point returns that point unchanged. The grid has a whole number of cells per tile edge, so cell edges coincide with tile edges and neighbouring tiles cluster identically. Every point inside the tile is counted: the per-tile scan limit of the content-type tiles does not apply to clustered layer tiles.
+
+A MultiPoint is reduced to its centroid: it is one point of one cluster (count 1), drawn at the centroid and owned by the tile that holds the centroid, even when none of its parts lies in that tile.
 
 The cell size derives from `clusterradius` (default 50), which has the meaning of MapLibre's `clusterRadius` (1/512 of a tile) so that the defaults reproduce the density of the OpenDataHub databrowser map. A greedy radius-R clusterer leaves about one cluster per (1.7 R)² pixels of populated map (measured against supercluster on 16,000 accommodations at zoom 6 to 12), so a tile has `round(512 / (1.7 R))` cells per edge: 6 for the default, 30 for radius 10, 2 for radius 200.
 
-Above `clustermaxzoom` there is no grid. Only points with identical coordinates stay merged, since zooming in can never separate them; all other points are returned on their own.
+Above `clustermaxzoom` there is no grid. Only points with identical coordinates stay merged, since zooming in can never separate them; all other points are returned on their own. Ownership by tile applies there too.
+
+**Change for content-type tiles.** Content-type tiles used to merge markers closer than 12 px on screen (`ST_ClusterDBSCAN`) before the grid, so two nearby points could end up in different grid cells yet in one cluster, and from zoom 17 on points closer than 12 px stayed merged. That distance merge is gone: points are merged only when they share a grid cell (up to `clustermaxzoom`) or have identical coordinates (above it). Clusters are therefore at most one per cell and no longer follow overlapping markers across a cell edge, and consumers that relied on the 12 px rule at high zoom now see such points separately above `clustermaxzoom`. The per-tile scan limit of the content-type tiles (5,000 rows below zoom 8, 10,000 below zoom 12) still applies to them.
 
 ---
 
@@ -256,7 +267,7 @@ GET /api/tiles/odhactivitypoi/12/2178/1430.pbf
 
 ## Generic layers
 
-Generic layers load geometry from a GeoJSONSeq request body into geo-api's own PostGIS database. Keys are opaque strings matching `[a-z0-9.-]+`, for example `sta-public-transport.gtfs-static`. geo-api does not read catalog tables or interpret dataset identifiers.
+Generic layers load geometry from a GeoJSONSeq request body into geo-api's own PostGIS database. Keys are opaque strings of 1 to 128 characters matching `[a-z0-9.-]`, for example `sta-public-transport.gtfs-static`. geo-api does not read catalog tables or interpret dataset identifiers.
 
 ### Endpoints
 
@@ -349,7 +360,7 @@ One tile over several keys, for a client that shows the layers of several keys a
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `keys` | string | — | Required. 1 to 100 comma-separated keys matching `[a-z0-9.-]+`, without blanks or empty entries; duplicates are ignored |
+| `keys` | string | — | Required. 1 to 100 comma-separated keys of 1 to 128 characters matching `[a-z0-9.-]`, without blanks or empty entries; duplicates are ignored |
 | `operationmode` | enum | `points` | As for single-key layer tiles |
 | `enableclustering` | bool | `true` | As for single-key layer tiles; clusters span all keys of an MVT layer |
 | `clusterradius` | int | `50` | As for single-key layer tiles |
@@ -359,11 +370,11 @@ One tile over several keys, for a client that shows the layers of several keys a
 
 - Features of every key are merged per layer name: the tile holds exactly one MVT layer per distinct name (MVT forbids repeated names), so points of different keys cluster together.
 - Every feature carries the properties of the single-key endpoint plus `key`, its layer key. A cluster's `key` is the sorted, comma-separated list of the distinct keys of its members (a single key when they all share one); each entry of its `members` (clusters of up to 10 points) is `{"id", "key", "data"}`. IDs are unique only within a key, so `id` together with `key` identifies a feature.
-- Every cluster (`count` above 1) also carries `counts`: the number of its members per key, as a JSON object in a string property (an MVT property cannot be nested), for example `"{\"accommodation.accommodations\":237,\"parking.stations\":63}"`. Its keys are exactly the keys named in the cluster's `key` and its values add up to `count`, also when all members share one key. A single feature has no `counts`, and the single-key endpoint never sends it. `counts` is computed in the same grid `GROUP BY` pass as `count`, from a sub-aggregate per cell and key; it adds no query per tile and does not change which `members` are listed.
+- Every cluster (`count` above 1) also carries `counts`: the number of its members per key, as a JSON object in a string property (an MVT property cannot be nested), for example `"{\"accommodation.accommodations\":237,\"parking.stations\":63}"`. Its keys are exactly the keys named in the cluster's `key` and its values add up to `count`, also when all members share one key. A single feature has no `counts`, and the single-key endpoint never sends it. `counts` is computed in the same grid `GROUP BY` pass as `count`, from a sub-aggregate per cell and key; it adds no query per tile and does not change which `members` are listed. Its length is bounded: a key is at most 128 characters and a tile lists at most 100 keys, so `counts` is at most 100 × (128 + 2 quotes + 1 colon + 19 digits of a 64-bit count) + 99 commas + 2 braces = **15,101 characters** (about 13,300 with single-digit counts, 14,200 with ten-digit counts). A single feature and a single-key cluster stay far below that. The request line of the merged endpoint is the tighter limit in practice: Kestrel's default of 8 KiB admits about 63 keys of 128 characters.
 - Unknown keys, keys whose first load is still running or failed, and keys without features in the tile are skipped; a layer still loading a replacement serves its active version. When no key contributes a feature the response is `204`.
 - `data` holds the properties selected by `jsonselector` as JSON text, or the feature's `name` (falling back to `Shortname`) without a selector. An invalid selector returns `400`.
 - Without clustering, the per-tile point limits of the shared pipeline (5,000 below zoom 8, 10,000 below zoom 12) apply to each merged MVT layer, not to each key. Clustered tiles count every point.
-- Rendered layer tiles are kept in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables) up to `GEO_TILE_CACHE_MAX_BYTES` (default 64 MiB). The cache key holds the active version of every key, so a version swap is never served from a tile of the previous version.
+- Rendered layer tiles are kept in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables) up to `GEO_TILE_CACHE_MAX_BYTES` (default 64 MiB). The cache key is a SHA-256 of the active version of every key and the settings that shape the tile, so a version swap is never served from a tile of the previous version and a list of 100 keys costs 64 characters. Each entry is accounted as its tile, its key and a fixed overhead of 256 bytes, so the limit bounds the real memory; empty tiles are cached too. Settings that cannot change a tile share an entry: `clusterradius` counts only as the resulting cells per tile, `clustermaxzoom` only as whether the tile's zoom is on the grid, `displaytracksonzoomlevel` only in `pointsandtracks` mode. Requests that miss the same entry at the same time share one render; one caller cancelling does not stop it for the others.
 - Tile coordinates use zoom 0–24. Invalid keys or tile parameters return `400` as `application/problem+json`. Tiles are served as `application/vnd.mapbox-vector-tile`.
 
 ### Database and configuration

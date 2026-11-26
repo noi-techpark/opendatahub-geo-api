@@ -34,7 +34,7 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         if (!IsAuthorized())
             return Unauthorized();
         if (!LayerKey.IsValid(key))
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: "key must match [a-z0-9.-]+.");
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: "key must match [a-z0-9.-]{1,128}.");
         if (string.IsNullOrWhiteSpace(version) || version.Length > MaxVersionLength || version.Any(char.IsControl))
             return Problem(statusCode: StatusCodes.Status400BadRequest,
                 detail: $"version must be a non-empty query parameter of at most {MaxVersionLength} printable characters.");
@@ -69,7 +69,7 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
     public async Task<IActionResult> Get(string key, CancellationToken cancellationToken)
     {
         if (!LayerKey.IsValid(key))
-            return BadRequest("key must match [a-z0-9.-]+.");
+            return BadRequest("key must match [a-z0-9.-]{1,128}.");
         var status = await store.GetAsync(key, cancellationToken);
         return status == null ? NotFound() : Ok(status);
     }
@@ -80,7 +80,7 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         if (!IsAuthorized())
             return Unauthorized();
         if (!LayerKey.IsValid(key))
-            return BadRequest("key must match [a-z0-9.-]+.");
+            return BadRequest("key must match [a-z0-9.-]{1,128}.");
         await ingest.DeleteAsync(key, cancellationToken);
         return NoContent();
     }

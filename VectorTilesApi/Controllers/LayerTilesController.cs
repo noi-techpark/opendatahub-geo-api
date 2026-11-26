@@ -68,7 +68,7 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
         var parsed = LayerKey.ParseList(keys);
         if (parsed == null)
             return Problem(statusCode: StatusCodes.Status400BadRequest,
-                detail: $"keys must be 1 to {LayerKey.MaxListLength} comma-separated keys matching [a-z0-9.-]+.");
+                detail: $"keys must be 1 to {LayerKey.MaxListLength} comma-separated keys matching [a-z0-9.-]{1,128}.");
         if (z is < 0 or > MaxMergedZoom || x < 0 || y < 0 || x >= (1 << z) || y >= (1 << z) ||
             !Enum.IsDefined(operationmode) || displaytracksonzoomlevel is < 0 or > 22 ||
             !clusterOptions.IsValid || !VectorTileService.IsValidLayerSelector(jsonselector))

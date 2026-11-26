@@ -11,12 +11,17 @@ public record LayerStatus(string Key, string Version, string Status, long Featur
 
 public static partial class LayerKey
 {
-    [GeneratedRegex(@"\A[a-z0-9.-]+\z")]
+    [GeneratedRegex(@"\A[a-z0-9.-]{1,128}\z")]
     private static partial Regex KeyRegex();
+
+    public const int MaxLength = 128;
 
     public const int MaxListLength = 100;
 
-    public const string ListPattern = "^[a-z0-9.-]+(,[a-z0-9.-]+)*$";
+    /// <summary>Longest `counts` property a merged cluster can carry: every key, its quotes, colon and a 19-digit count, comma-separated, in braces.</summary>
+    public const int MaxCountsLength = MaxListLength * (MaxLength + 2 + 1 + 19) + (MaxListLength - 1) + 2;
+
+    public const string ListPattern = "^[a-z0-9.-]{1,128}(,[a-z0-9.-]{1,128})*$";
 
     public static bool IsValid(string? key) => key != null && KeyRegex().IsMatch(key);
 

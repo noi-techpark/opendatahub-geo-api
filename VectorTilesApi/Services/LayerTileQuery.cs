@@ -16,14 +16,14 @@ public partial class VectorTileService
 
     public static string CreateLayerTileQuery(string? jsonselector, AllowedOperationMode operationMode,
         bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions = null) =>
-        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions, false, """
+        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions, false, $"""
             WITH layer_source AS (
                 SELECT f.fid AS id, f.props AS data, f.geom,
                     CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom
                 FROM layer_feature f
                 WHERE f.key = l.key AND f.generation = l.active_id AND f.layer = names.name
-                    AND ST_Intersects(f.geom,
-                        ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326))
+                    AND f.geom && {SearchGeom}
+                    AND (ST_GeometryType(f.geom) = 'ST_MultiPoint' OR ST_Intersects(f.geom, {SearchGeom}))
             ), bounds AS (
             """);
 
@@ -33,7 +33,7 @@ public partial class VectorTileService
     /// </summary>
     public static string CreateLayersTileQuery(string? jsonselector, AllowedOperationMode operationMode, bool cluster,
         int displayTracksOnZoomLevel, ClusterOptions? clusterOptions = null) =>
-        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions, true, """
+        CreateLayerQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions, true, $"""
             WITH layer_source AS (
                 SELECT f.fid AS id, f.props AS data, f.geom,
                     CASE WHEN ST_GeometryType(f.geom) IN ('ST_Point', 'ST_MultiPoint') THEN f.geom END AS point_geom,
@@ -41,8 +41,8 @@ public partial class VectorTileService
                 FROM layer l
                 JOIN layer_feature f ON f.key = l.key AND f.generation = l.active_id
                 WHERE l.key = ANY(@keys) AND f.layer = names.name
-                    AND ST_Intersects(f.geom,
-                        ST_Transform(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), 4326))
+                    AND f.geom && {SearchGeom}
+                    AND (ST_GeometryType(f.geom) = 'ST_MultiPoint' OR ST_Intersects(f.geom, {SearchGeom}))
             ), bounds AS (
             """);
 

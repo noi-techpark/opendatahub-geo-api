@@ -52,7 +52,8 @@ public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["PG_CONNECTION"] = ConnectionString,
             ["GEO_INGEST_TOKEN"] = Token,
             ["GEO_INGEST_SPOOL_DIR"] = SpoolDirectory,
-            ["GEO_INGEST_MAX_BODY_BYTES"] = MaxBodyBytes.ToString()
+            ["GEO_INGEST_MAX_BODY_BYTES"] = MaxBodyBytes.ToString(),
+            ["GEO_TILE_CACHE_SECONDS"] = "60"
         }));
         builder.ConfigureServices(services => services.AddSingleton<LayerSpool>(provider => new WrappingSpool(this,
             provider.GetRequiredService<IConfiguration>(), provider.GetRequiredService<ILogger<LayerSpool>>())));

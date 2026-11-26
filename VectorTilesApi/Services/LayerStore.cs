@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Memory;
 using Npgsql;
@@ -15,17 +18,34 @@ public sealed class LayerStore : IDisposable
     private readonly NpgsqlDataSource _dataSource;
     private readonly MemoryCache _tileCache;
     private readonly TimeSpan _tileCacheTtl;
+    private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _rendering = new();
 
     public LayerStore(IConfiguration configuration)
     {
         _tileCacheTtl = TimeSpan.FromSeconds(Math.Max(0, configuration.GetValue("GEO_TILE_CACHE_SECONDS", 60)));
         _tileCache = new MemoryCache(new MemoryCacheOptions
         {
-            SizeLimit = Math.Max(1, configuration.GetValue("GEO_TILE_CACHE_MAX_BYTES", 64L * 1024 * 1024))
+            SizeLimit = Math.Max(1, configuration.GetValue("GEO_TILE_CACHE_MAX_BYTES", 64L * 1024 * 1024)),
+            TrackStatistics = true
         });
         var connectionString = configuration["PG_CONNECTION"] ?? configuration.GetConnectionString("PostgreSQL")
             ?? throw new InvalidOperationException("PG_CONNECTION or ConnectionStrings:PostgreSQL is required.");
         _dataSource = NpgsqlDataSource.Create(connectionString);
+    }
+
+    private long _renders;
+
+    /// <summary>Tiles rendered by the database since start, cache hits and shared renders excluded.</summary>
+    public long TileRenders => Interlocked.Read(ref _renders);
+
+    /// <summary>Entries and accounted bytes currently held by the tile cache.</summary>
+    public (long Entries, long Bytes) TileCacheUsage
+    {
+        get
+        {
+            var statistics = _tileCache.GetCurrentStatistics();
+            return (statistics?.CurrentEntryCount ?? 0, statistics?.CurrentEstimatedSize ?? 0);
+        }
     }
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
@@ -162,7 +182,7 @@ public sealed class LayerStore : IDisposable
         var cacheKey = TileCacheKey($"single:{key}@{generation}", z, x, y, jsonselector, operationMode, cluster,
             displayTracksOnZoomLevel, clusterOptions);
         return await CachedTileAsync(cacheKey, () => RenderTileAsync(key, z, x, y, jsonselector, operationMode,
-            cluster, displayTracksOnZoomLevel, clusterOptions, cancellationToken));
+            cluster, displayTracksOnZoomLevel, clusterOptions, CancellationToken.None), cancellationToken);
     }
 
     public async Task<byte[]> GetMergedTileAsync(IReadOnlyCollection<string> keys, int z, int x, int y, string? jsonselector,
@@ -175,7 +195,7 @@ public sealed class LayerStore : IDisposable
         var cacheKey = TileCacheKey("merged:" + string.Join(',', generations.Select(g => $"{g.Key}@{g.Generation}")), z, x, y,
             jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions);
         return await CachedTileAsync(cacheKey, () => RenderMergedTileAsync(keys, z, x, y, jsonselector, operationMode,
-            cluster, displayTracksOnZoomLevel, clusterOptions, cancellationToken));
+            cluster, displayTracksOnZoomLevel, clusterOptions, CancellationToken.None), cancellationToken);
     }
 
     private async Task<Guid?> ActiveGenerationAsync(string key, CancellationToken cancellationToken)
@@ -189,7 +209,7 @@ public sealed class LayerStore : IDisposable
         CancellationToken cancellationToken)
     {
         await using var command = _dataSource.CreateCommand(
-            "SELECT key, active_id FROM layer WHERE key = ANY(@keys) AND active_id IS NOT NULL ORDER BY key");
+            "SELECT key, active_id FROM layer WHERE key = ANY(@keys) AND active_id IS NOT NULL ORDER BY key COLLATE \"C\"");
         command.Parameters.AddWithValue("keys", keys.ToArray());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var generations = new List<(string, Guid)>();
@@ -200,32 +220,58 @@ public sealed class LayerStore : IDisposable
 
     // A swap publishes a new generation, so a tile cached under the previous one is never served again. A tile
     // rendered after the generation was read can only be newer than its cache key says, never older.
+    // Settings that cannot change the tile are left out, so equivalent requests share an entry: the cluster
+    // settings only matter as the cells per tile and whether the zoom is on the grid, and the track threshold
+    // only in pointsandtracks mode. The key is hashed, so a list of 100 keys costs 64 characters.
     private static string TileCacheKey(string generations, int z, int x, int y, string? jsonselector,
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions)
     {
         var options = clusterOptions ?? ClusterOptions.Default;
-        return $"{generations}|{z}/{x}/{y}|{jsonselector}|{operationMode}|{cluster}|{displayTracksOnZoomLevel}|{options.Radius}|{options.MaxZoom}";
+        var clustering = cluster && operationMode != AllowedOperationMode.tracks
+            ? z <= options.MaxZoom ? $"grid{options.CellsPerTile}" : "identical"
+            : "none";
+        var tracks = operationMode == AllowedOperationMode.pointsandtracks ? displayTracksOnZoomLevel : 0;
+        var identity = $"{generations}|{z}/{x}/{y}|{jsonselector}|{operationMode}|{clustering}|{tracks}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
     }
 
-    private async Task<byte[]> CachedTileAsync(string cacheKey, Func<Task<byte[]>> render)
+    // Counted per entry: the tile, the key (UTF-16) and the bookkeeping of the cache entry itself.
+    private const int EntryOverheadBytes = 256;
+
+    private async Task<byte[]> CachedTileAsync(string cacheKey, Func<Task<byte[]>> render, CancellationToken cancellationToken)
     {
         if (_tileCacheTtl == TimeSpan.Zero)
-            return await render();
+            return await render().WaitAsync(cancellationToken);
         if (_tileCache.TryGetValue(cacheKey, out byte[]? cached) && cached != null)
             return cached;
-        var tile = await render();
-        _tileCache.Set(cacheKey, tile, new MemoryCacheEntryOptions
+        // Concurrent misses share one render, which no single caller's cancellation may stop.
+        var shared = _rendering.GetOrAdd(cacheKey, _ => new Lazy<Task<byte[]>>(() => RenderAndCacheAsync(cacheKey, render)));
+        return await shared.Value.WaitAsync(cancellationToken);
+    }
+
+    private async Task<byte[]> RenderAndCacheAsync(string cacheKey, Func<Task<byte[]>> render)
+    {
+        try
         {
-            Size = Math.Max(1, tile.Length),
-            AbsoluteExpirationRelativeToNow = _tileCacheTtl
-        });
-        return tile;
+            var tile = await render();
+            _tileCache.Set(cacheKey, tile, new MemoryCacheEntryOptions
+            {
+                Size = tile.Length + cacheKey.Length * sizeof(char) + EntryOverheadBytes,
+                AbsoluteExpirationRelativeToNow = _tileCacheTtl
+            });
+            return tile;
+        }
+        finally
+        {
+            _rendering.TryRemove(cacheKey, out _);
+        }
     }
 
     private async Task<byte[]> RenderTileAsync(string key, int z, int x, int y, string? jsonselector,
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions,
         CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _renders);
         var innerQuery = VectorTileService.CreateLayerTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel,
             clusterOptions).Replace("@mvt_layer", "names.name");
         // One statement keeps the active generation and every MVT layer on the same MVCC snapshot.
@@ -249,6 +295,7 @@ public sealed class LayerStore : IDisposable
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions,
         CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _renders);
         var innerQuery = VectorTileService.CreateLayersTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel,
             clusterOptions).Replace("@mvt_layer", "names.name");
         // One statement reads every key's active generation on the same MVCC snapshot. Layer names are
