@@ -680,4 +680,165 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
         Assert.Equal(HttpStatusCode.BadRequest, single.StatusCode);
         Assert.True(LayerKey.IsValid(new string('a', LayerKey.MaxLength)));
     }
+
+    [Fact]
+    public async Task ThousandsOfSmallCellsAreAggregatedOnceAndFast()
+    {
+        var first = Key();
+        var second = Key();
+        await LoadAsync(first, SpreadPoints("a", 2500, 31));
+        await LoadAsync(second, SpreadPoints("b", 2500, 32));
+        var keys = $"{first},{second}";
+
+        foreach (var query in new[] { "clusterradius=10", "clusterradius=10&jsonselector=name", "clustermaxzoom=7", "clustermaxzoom=7&jsonselector=name" })
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var merged = await MergedAsync(keys, SpreadZoom, SpreadX, SpreadY, query);
+            var single = await SingleAsync(first, SpreadZoom, SpreadX, SpreadY, query);
+            watch.Stop();
+
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"{query}: {watch.Elapsed}");
+            Assert.Equal(5000, Total(merged));
+            Assert.Equal(2500, Total(single));
+            Assert.All(merged.Where(f => Count(f) > 1), f => Assert.Equal(Count(f), CountsOf(f).Values.Sum()));
+            AssertMembersFollowTheCount(merged);
+            AssertMembersFollowTheCount(single);
+        }
+        Assert.Equal(5000, (await MergedAsync(keys, SpreadZoom, SpreadX, SpreadY, "clustermaxzoom=7")).Count);
+    }
+
+    [Fact]
+    public async Task ClusterOutputIsInAStableOrder()
+    {
+        var first = Key();
+        var second = Key();
+        await LoadAsync(first, SpreadPoints("a", 800, 33));
+        await LoadAsync(second, SpreadPoints("b", 800, 34));
+        using var store = NewStore(0);
+
+        async Task<byte[]> Render() => await store.GetMergedTileAsync([first, second], SpreadZoom, SpreadX, SpreadY, null,
+            AllowedOperationMode.points, true, 12, new ClusterOptions(20), default);
+        var once = await Render();
+
+        Assert.Equal(once, await Render());
+        var ids = MvtReader.ReadLayers(once)["points"].Select(f => (string)f["id"]!).ToList();
+        Assert.Equal(ids.Order(StringComparer.Ordinal), ids);
+    }
+
+    public static IEnumerable<object[]> ClusterSettings() =>
+        [[""], ["enableclustering=false"], ["clusterradius=10"], ["clustermaxzoom=0"]];
+
+    private async Task AssertEveryPointInItsOwnTile(string[] keys, int z, (string Id, double Lon, double Lat)[] points, string query)
+    {
+        var n = 1 << z;
+        foreach (var tile in points.GroupBy(p => (X: Math.Min(n - 1, TileOf(p.Lon, p.Lat, z).X), Y: Math.Min(n - 1, TileOf(p.Lon, p.Lat, z).Y))))
+        {
+            var (x, y) = tile.Key;
+            var mine = tile.Count(p => p.Id.StartsWith(keys[0], StringComparison.Ordinal));
+            var single = await AnyTileAsync($"/api/tiles/layer/{keys[0]}/{z}/{x}/{y}.pbf?{query}");
+            var merged = await AnyTileAsync($"/api/tiles/layers/{z}/{x}/{y}.pbf?keys={string.Join(',', keys)}&{query}");
+            Assert.True(Total(single) == mine, $"[{query}] z{z} {x}/{y} single: {Total(single)} of {mine}");
+            Assert.True(Total(merged) == tile.Count(), $"[{query}] z{z} {x}/{y} merged: {Total(merged)} of {tile.Count()}");
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(ClusterSettings))]
+    public async Task TilesAtTheEdgesOfTheWorldKeepTheirPoints(string query)
+    {
+        var key = Key();
+        var other = Key();
+        (string Id, double Lon, double Lat)[] points =
+        [
+            (key + "nw", -100, 40), (key + "ne", 100, 40), (key + "sw", -100, -40), (key + "se", 100, -40),
+            (key + "w", -180, 10), (key + "e", 180, 10), (key + "far-w", -179.9, -60), (key + "far-e", 179.9, 60),
+            (key + "fiji", 178.0, -17.7), (key + "anchorage", -149.9, 61.2), (key + "tonga", -175.2, -21.1),
+            (other + "ne", 100, 41), (other + "east", 179.99, 46.5)
+        ];
+        await LoadAsync(key, points.Where(p => p.Id.StartsWith(key)).Select(p => Point(p.Id, p.Lon, p.Lat)));
+        await LoadAsync(other, points.Where(p => p.Id.StartsWith(other)).Select(p => Point(p.Id, p.Lon, p.Lat)));
+
+        foreach (var z in new[] { 1, 2, 6, 8 })
+            await AssertEveryPointInItsOwnTile([key, other], z, points, query);
+
+        var world = await AnyTileAsync($"/api/tiles/layers/0/0/0.pbf?keys={key},{other}&{query}");
+        Assert.Equal(points.Length, Total(world));
+        Assert.Equal(points.Count(p => p.Id.StartsWith(key)), Total(await AnyTileAsync($"/api/tiles/layer/{key}/0/0/0.pbf?{query}")));
+    }
+
+    [Fact]
+    public async Task AbandonedRendersStopAndOnlyTheLastWaiterStopsASharedOne()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 60_000, 41));
+        using var store = new LayerStore(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["PG_CONNECTION"] = factory.ConnectionString,
+            ["GEO_TILE_CACHE_SECONDS"] = "60",
+            ["GEO_TILE_RENDER_CONCURRENCY"] = "2"
+        }).Build());
+
+        Task<byte[]> Get(string selector, CancellationToken token) => store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY,
+            selector, AllowedOperationMode.points, true, 12, null, token);
+
+        using var first = new CancellationTokenSource();
+        using var second = new CancellationTokenSource();
+        var a = Get("name", first.Token);
+        var b = Get("name", second.Token);
+        await Task.Delay(50);
+        first.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a);
+        Assert.Equal(1, store.InFlightRenders);
+        Assert.NotEmpty(await b);
+
+        var cancelled = Enumerable.Range(0, 12).Select(i =>
+        {
+            var cts = new CancellationTokenSource(30);
+            return (Task: Get("name" + new string('x', i + 1), cts.Token), cts);
+        }).ToList();
+        foreach (var (task, _) in cancelled)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.InFlightRenders > 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        Assert.Equal(0, store.InFlightRenders);
+        await using var connection = new Npgsql.NpgsqlConnection(factory.ConnectionString);
+        await connection.OpenAsync();
+        long Running()
+        {
+            using var command = new Npgsql.NpgsqlCommand(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%layer_feature%' AND pid <> pg_backend_pid()", connection);
+            return (long)command.ExecuteScalar()!;
+        }
+        deadline = DateTime.UtcNow.AddSeconds(3);
+        while (Running() > 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(50);
+        Assert.Equal(0, Running());
+        Assert.True(store.TileRenders <= 1 + 2 + 2, $"{store.TileRenders} renders started for 13 requests behind 2 slots");
+        Assert.Equal(1, store.TileCacheUsage.Entries);
+        foreach (var (_, cts) in cancelled)
+            cts.Dispose();
+    }
+
+    [Fact]
+    public async Task TileRendersAreCappedByTheSlotLimit()
+    {
+        var key = Key();
+        await LoadAsync(key, SpreadPoints("p", 30_000, 42));
+        using var store = new LayerStore(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["PG_CONNECTION"] = factory.ConnectionString,
+            ["GEO_TILE_CACHE_SECONDS"] = "0",
+            ["GEO_TILE_RENDER_CONCURRENCY"] = "2"
+        }).Build());
+
+        var tiles = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => store.GetMergedTileAsync([key], SpreadZoom, SpreadX, SpreadY,
+            "name" + new string('x', i), AllowedOperationMode.points, true, 12, null, default)));
+
+        Assert.All(tiles, tile => Assert.NotEmpty(tile));
+        Assert.Equal(8, store.TileRenders);
+        Assert.Equal(2, store.RenderConcurrency.Peak);
+        Assert.Equal(0, store.RenderConcurrency.Active);
+    }
 }

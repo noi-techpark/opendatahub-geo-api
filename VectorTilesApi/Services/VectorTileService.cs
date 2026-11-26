@@ -356,7 +356,8 @@ return $@"
 
          SELECT id, data::text, count, cluster, members, 'point' AS geom_type, {Key("key, counts, ")}geom
         FROM mvtgeom_points
-        WHERE geom IS NOT NULL        
+        WHERE geom IS NOT NULL{(clusterpoints ? $@"
+        ORDER BY geom_type, id{Key(", key")}, geom" : "")}
     ) mvtgeom;";
     }
 
@@ -415,7 +416,7 @@ return $@"
         )
 
         SELECT ST_AsMVT(mvtgeom.*, {(type == null ? "@mvt_layer" : $"'{type}'")}, 4096, 'geom')
-        FROM mvtgeom;";
+        FROM {(clusterpoints ? $"(SELECT * FROM mvtgeom ORDER BY id{Key(", key")}, geom)" : "mvtgeom")} mvtgeom;";
     }
 
 
@@ -432,9 +433,15 @@ return $@"
         END";
 
     // The search box is a hair wider than the tile so that no point on a tile edge is lost to rounding; which
-    // tile owns a point is decided by its grid cell, not by this box.
-    private const string SearchGeom =
-        "ST_Transform(ST_Expand(ST_MakeEnvelope(@xmin, @ymin, @xmax, @ymax, 3857), (@xmax - @xmin) * 0.000001), 4326)";
+    // tile owns a point is decided by its grid cell, not by this box. It is clamped to the Web Mercator world:
+    // past the antimeridian the transform wraps and the box would invert.
+    private const string SearchGeom = """
+        ST_Transform(ST_MakeEnvelope(
+            GREATEST(@xmin - (@xmax - @xmin) * 0.000001, -20037508.342789244),
+            GREATEST(@ymin - (@xmax - @xmin) * 0.000001, -20037508.342789244),
+            LEAST(@xmax + (@xmax - @xmin) * 0.000001, 20037508.342789244),
+            LEAST(@ymax + (@xmax - @xmin) * 0.000001, 20037508.342789244), 3857), 4326)
+        """;
 
     // Clustering decides ownership by cell afterwards; the bounding box test lets a MultiPoint reach the tile
     // that holds its centroid even when none of its parts do.
@@ -501,6 +508,18 @@ return $@"
         FROM owned
         GROUP BY cell_x, cell_y
     )";
+        // A small cell is aggregated again straight from the owned points, with everything in one aggregate, and
+        // joined to nothing: a join of the two aggregates degrades to a nested loop that re-runs this one per cell.
+        var smallKeys = withKey ? @"
+            array_agg(o.key ORDER BY o.key COLLATE ""C"") AS key_list," : "";
+        var smallKeyColumns = withKey ? @" COALESCE(k.key, s.key_list[1]) AS key, k.counts," : "";
+        var smallKeyJoin = withKey ? @"
+        LEFT JOIN LATERAL (
+            SELECT string_agg(per_key.key, ',' ORDER BY per_key.key COLLATE ""C"") AS key,
+                '{' || string_agg(to_json(per_key.key)::text || ':' || per_key.n, ',' ORDER BY per_key.key COLLATE ""C"") || '}' AS counts
+            FROM (SELECT key, COUNT(*) AS n FROM unnest(s.key_list) AS key GROUP BY key) per_key
+            WHERE s.count > 1
+        ) k ON true" : "";
 
         return $@"
     located AS (
@@ -514,10 +533,11 @@ return $@"
     gridded AS (
         SELECT
             loc.*,
-            floor((loc.lon + 180.0) / 360.0 * power(2.0::float8, @zoom) * {cells}) AS grid_x,
-            floor((0.5 - ln((1 + sin(radians(LEAST(GREATEST(loc.lat, -85.0511287798), 85.0511287798)))) /
+            LEAST(GREATEST(floor((loc.lon + 180.0) / 360.0 * power(2.0::float8, @zoom) * {cells}), 0),
+                power(2.0::float8, @zoom) * {cells} - 1) AS grid_x,
+            LEAST(GREATEST(floor((0.5 - ln((1 + sin(radians(LEAST(GREATEST(loc.lat, -85.0511287798), 85.0511287798)))) /
                 (1 - sin(radians(LEAST(GREATEST(loc.lat, -85.0511287798), 85.0511287798))))) / (4 * pi())) *
-                power(2.0::float8, @zoom) * {cells}) AS grid_y
+                power(2.0::float8, @zoom) * {cells}), 0), power(2.0::float8, @zoom) * {cells} - 1) AS grid_y
         FROM located loc
         OFFSET 0
     ),
@@ -536,20 +556,27 @@ return $@"
 
     small AS (
         SELECT
-            o.cell_x, o.cell_y,
+            MIN(o.id) AS id,
+            COUNT(*) AS count,{smallKeys}
             CASE WHEN COUNT(*) = 1 THEN {jsonselectorquerycluster} END AS data,
             CASE WHEN COUNT(*) > 1
                 THEN jsonb_agg(jsonb_build_object('id', o.id, {Key("'key', o.key, ")}'data', o.data) ORDER BY o.id{Key(", o.key")})::text
-            END AS members
+            END AS members,
+            ST_SetSRID(ST_MakePoint(AVG(o.lon), AVG(o.lat)), 4326) AS geom
         FROM owned o
         WHERE COALESCE((o.cell_x, o.cell_y) IN (SELECT cell_x, cell_y FROM grouped WHERE count <= {MaxClusterMembers}), false)
         GROUP BY o.cell_x, o.cell_y
     ),
 
     clustered AS (
-        SELECT g.id, s.data, g.count, s.members,{Key(" g.key, CASE WHEN g.count > 1 THEN g.counts END AS counts,")} g.geom
+        SELECT g.id, null AS data, g.count, null::text AS members,{Key(" g.key, CASE WHEN g.count > 1 THEN g.counts END AS counts,")} g.geom
         FROM grouped g
-        LEFT JOIN small s USING (cell_x, cell_y)
+        WHERE g.count > {MaxClusterMembers}
+
+        UNION ALL
+
+        SELECT s.id, s.data, s.count, s.members,{smallKeyColumns} s.geom
+        FROM small s{smallKeyJoin}
     )";
     }
 

@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,7 +17,17 @@ public sealed class LayerStore : IDisposable
     private readonly NpgsqlDataSource _dataSource;
     private readonly MemoryCache _tileCache;
     private readonly TimeSpan _tileCacheTtl;
-    private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _rendering = new();
+    private readonly Dictionary<string, InFlightRender> _rendering = [];
+    private readonly SemaphoreSlim _renderSlots;
+    private readonly int _renderConcurrency;
+
+    // One database render that every caller of the same tile waits on; it is cancelled when the last one leaves.
+    private sealed class InFlightRender(CancellationTokenSource cancellation)
+    {
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public Task<byte[]> Task { get; set; } = System.Threading.Tasks.Task.FromResult<byte[]>([]);
+        public int Waiters { get; set; }
+    }
 
     public LayerStore(IConfiguration configuration)
     {
@@ -30,13 +39,35 @@ public sealed class LayerStore : IDisposable
         });
         var connectionString = configuration["PG_CONNECTION"] ?? configuration.GetConnectionString("PostgreSQL")
             ?? throw new InvalidOperationException("PG_CONNECTION or ConnectionStrings:PostgreSQL is required.");
-        _dataSource = NpgsqlDataSource.Create(connectionString);
+        // Tile queries are short, and their row estimates are rough enough to trigger JIT compilation that costs
+        // more than the query and cannot be cancelled while it runs.
+        var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        builder.Options = $"{builder.Options} -c jit=off".Trim();
+        _dataSource = NpgsqlDataSource.Create(builder.ConnectionString);
+        // Tile renders may use at most half of the pool, so reads of layer status and ingest always find a connection.
+        var poolSize = builder.MaxPoolSize;
+        _renderConcurrency = Math.Clamp(
+            configuration.GetValue("GEO_TILE_RENDER_CONCURRENCY", Math.Min(Environment.ProcessorCount, Math.Max(1, poolSize / 2))),
+            1, Math.Max(1, poolSize - 2));
+        _renderSlots = new SemaphoreSlim(_renderConcurrency);
     }
 
     private long _renders;
 
     /// <summary>Tiles rendered by the database since start, cache hits and shared renders excluded.</summary>
     public long TileRenders => Interlocked.Read(ref _renders);
+
+    private int _activeRenders;
+    private int _peakRenders;
+
+    /// <summary>Renders holding a database slot right now, and the most that did at once.</summary>
+    public (int Active, int Peak) RenderConcurrency => (Volatile.Read(ref _activeRenders), Volatile.Read(ref _peakRenders));
+
+    /// <summary>Renders that callers are still waiting for.</summary>
+    public int InFlightRenders
+    {
+        get { lock (_rendering) return _rendering.Count; }
+    }
 
     /// <summary>Entries and accounted bytes currently held by the tile cache.</summary>
     public (long Entries, long Bytes) TileCacheUsage
@@ -181,8 +212,8 @@ public sealed class LayerStore : IDisposable
             return [];
         var cacheKey = TileCacheKey($"single:{key}@{generation}", z, x, y, jsonselector, operationMode, cluster,
             displayTracksOnZoomLevel, clusterOptions);
-        return await CachedTileAsync(cacheKey, () => RenderTileAsync(key, z, x, y, jsonselector, operationMode,
-            cluster, displayTracksOnZoomLevel, clusterOptions, CancellationToken.None), cancellationToken);
+        return await CachedTileAsync(cacheKey, token => RenderTileAsync(key, z, x, y, jsonselector, operationMode,
+            cluster, displayTracksOnZoomLevel, clusterOptions, token), cancellationToken);
     }
 
     public async Task<byte[]> GetMergedTileAsync(IReadOnlyCollection<string> keys, int z, int x, int y, string? jsonselector,
@@ -194,8 +225,8 @@ public sealed class LayerStore : IDisposable
             return [];
         var cacheKey = TileCacheKey("merged:" + string.Join(',', generations.Select(g => $"{g.Key}@{g.Generation}")), z, x, y,
             jsonselector, operationMode, cluster, displayTracksOnZoomLevel, clusterOptions);
-        return await CachedTileAsync(cacheKey, () => RenderMergedTileAsync(keys, z, x, y, jsonselector, operationMode,
-            cluster, displayTracksOnZoomLevel, clusterOptions, CancellationToken.None), cancellationToken);
+        return await CachedTileAsync(cacheKey, token => RenderMergedTileAsync(keys, z, x, y, jsonselector, operationMode,
+            cluster, displayTracksOnZoomLevel, clusterOptions, token), cancellationToken);
     }
 
     private async Task<Guid?> ActiveGenerationAsync(string key, CancellationToken cancellationToken)
@@ -238,22 +269,47 @@ public sealed class LayerStore : IDisposable
     // Counted per entry: the tile, the key (UTF-16) and the bookkeeping of the cache entry itself.
     private const int EntryOverheadBytes = 256;
 
-    private async Task<byte[]> CachedTileAsync(string cacheKey, Func<Task<byte[]>> render, CancellationToken cancellationToken)
+    private async Task<byte[]> CachedTileAsync(string cacheKey, Func<CancellationToken, Task<byte[]>> render,
+        CancellationToken cancellationToken)
     {
         if (_tileCacheTtl == TimeSpan.Zero)
-            return await render().WaitAsync(cancellationToken);
+            return await render(cancellationToken);
         if (_tileCache.TryGetValue(cacheKey, out byte[]? cached) && cached != null)
             return cached;
-        // Concurrent misses share one render, which no single caller's cancellation may stop.
-        var shared = _rendering.GetOrAdd(cacheKey, _ => new Lazy<Task<byte[]>>(() => RenderAndCacheAsync(cacheKey, render)));
-        return await shared.Value.WaitAsync(cancellationToken);
+
+        // Concurrent misses share one render. It belongs to no single caller: it stops only when the last one
+        // gives up, so abandoned requests do not leave queries running on the database.
+        InFlightRender flight;
+        lock (_rendering)
+        {
+            if (!_rendering.TryGetValue(cacheKey, out flight!) || flight.Cancellation.IsCancellationRequested)
+            {
+                flight = new InFlightRender(new CancellationTokenSource());
+                flight.Task = RenderAndCacheAsync(cacheKey, flight, render);
+                _rendering[cacheKey] = flight;
+            }
+            flight.Waiters++;
+        }
+        try
+        {
+            return await flight.Task.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            lock (_rendering)
+            {
+                if (--flight.Waiters == 0 && !flight.Task.IsCompleted)
+                    flight.Cancellation.Cancel();
+            }
+        }
     }
 
-    private async Task<byte[]> RenderAndCacheAsync(string cacheKey, Func<Task<byte[]>> render)
+    private async Task<byte[]> RenderAndCacheAsync(string cacheKey, InFlightRender flight,
+        Func<CancellationToken, Task<byte[]>> render)
     {
         try
         {
-            var tile = await render();
+            var tile = await Task.Run(() => render(flight.Cancellation.Token));
             _tileCache.Set(cacheKey, tile, new MemoryCacheEntryOptions
             {
                 Size = tile.Length + cacheKey.Length * sizeof(char) + EntryOverheadBytes,
@@ -263,7 +319,31 @@ public sealed class LayerStore : IDisposable
         }
         finally
         {
-            _rendering.TryRemove(cacheKey, out _);
+            lock (_rendering)
+            {
+                if (_rendering.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, flight))
+                    _rendering.Remove(cacheKey);
+            }
+        }
+    }
+
+    private async Task<IAsyncDisposable> AcquireRenderSlotAsync(CancellationToken cancellationToken)
+    {
+        await _renderSlots.WaitAsync(cancellationToken);
+        var active = Interlocked.Increment(ref _activeRenders);
+        int peak;
+        while (active > (peak = Volatile.Read(ref _peakRenders)) && Interlocked.CompareExchange(ref _peakRenders, active, peak) != peak) { }
+        Interlocked.Increment(ref _renders);
+        return new RenderSlot(this);
+    }
+
+    private sealed class RenderSlot(LayerStore store) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Decrement(ref store._activeRenders);
+            store._renderSlots.Release();
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -271,7 +351,7 @@ public sealed class LayerStore : IDisposable
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions,
         CancellationToken cancellationToken)
     {
-        Interlocked.Increment(ref _renders);
+        await using var slot = await AcquireRenderSlotAsync(cancellationToken);
         var innerQuery = VectorTileService.CreateLayerTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel,
             clusterOptions).Replace("@mvt_layer", "names.name");
         // One statement keeps the active generation and every MVT layer on the same MVCC snapshot.
@@ -295,7 +375,7 @@ public sealed class LayerStore : IDisposable
         AllowedOperationMode operationMode, bool cluster, int displayTracksOnZoomLevel, ClusterOptions? clusterOptions,
         CancellationToken cancellationToken)
     {
-        Interlocked.Increment(ref _renders);
+        await using var slot = await AcquireRenderSlotAsync(cancellationToken);
         var innerQuery = VectorTileService.CreateLayersTileQuery(jsonselector, operationMode, cluster, displayTracksOnZoomLevel,
             clusterOptions).Replace("@mvt_layer", "names.name");
         // One statement reads every key's active generation on the same MVCC snapshot. Layer names are

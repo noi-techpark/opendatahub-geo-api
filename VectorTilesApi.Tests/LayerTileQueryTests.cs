@@ -41,7 +41,7 @@ public class LayerTileQueryTests
     {
         var query = VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12);
         Assert.Contains("@zoom <= 16", query);
-        Assert.Contains("@zoom) * 6) AS grid_x", query);
+        Assert.Contains("@zoom) * 6 - 1)", query);
         Assert.Equal(ClusterOptions.Default, new ClusterOptions());
     }
 
@@ -61,7 +61,7 @@ public class LayerTileQueryTests
         })
         {
             Assert.Contains($"@zoom <= {maxZoom}", query);
-            Assert.Contains($"@zoom) * {cells}) AS grid_x", query);
+            Assert.Contains($"@zoom) * {cells} - 1)", query);
         }
     }
 
