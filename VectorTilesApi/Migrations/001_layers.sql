@@ -1,3 +1,4 @@
+-- IF NOT EXISTS adopts databases whose layer tables predate the layer_migration ledger.
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE TABLE IF NOT EXISTS layer (

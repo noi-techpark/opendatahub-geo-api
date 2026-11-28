@@ -10,8 +10,8 @@ namespace OpenDataHubVectorTileApi.OpenApi;
 
 /// <summary>
 /// Documents a required binary request body that the action reads from <c>Request.Body</c> itself, and the
-/// query parameters the action requires. <c>[Consumes]</c> and <c>[BindRequired]</c> are not used because their
-/// 415 and 400 would be returned before the action's own 401 check.
+/// query parameters the action requires. The action checks both itself rather than through <c>[Consumes]</c> and
+/// <c>[BindRequired]</c>, so that every rejection is its own problem detail.
 /// </summary>
 [AttributeUsage(AttributeTargets.Method)]
 public sealed class StreamedRequestBodyAttribute(string mediaType, params string[] requiredQuery) : Attribute

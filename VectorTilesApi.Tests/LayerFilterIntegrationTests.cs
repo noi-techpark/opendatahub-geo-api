@@ -8,11 +8,13 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -46,9 +48,8 @@ public class LayerFilterIntegrationTests(PostgisApiFactory factory)
         var content = new StringContent(string.Join("\n", features), Encoding.UTF8, "application/geo+json-seq");
         using var response = await client.PostAsync($"/api/layers/{key}?version=v1&filters={Uri.EscapeDataString(filters)}", content);
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        while ((await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}", timeout.Token))!.Status != "ready")
-            await Task.Delay(20, timeout.Token);
+        await TestWait.UntilAsync(async () =>
+            (await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}"))!.Status == LayerState.ready, $"{key} to be ready");
     }
 
     private async Task<JsonElement> FiltersAsync(string path)
@@ -92,7 +93,7 @@ public class LayerFilterIntegrationTests(PostgisApiFactory factory)
     public async Task ALayerWithoutADeclarationHasNoFilters()
     {
         var key = Key();
-        var store = factory.Services.GetRequiredService<LayerStore>();
+        var store = factory.Layers;
         var request = Guid.NewGuid();
         await store.BeginAsync(key, "v1", request, [], default);
         await store.PublishAsync(key, request, default);
@@ -232,9 +233,8 @@ public class LayerFilterIntegrationTests(PostgisApiFactory factory)
         var broken = new StringContent("{\"type\":\"Feature\"}", Encoding.UTF8, "application/geo+json-seq");
         using (var response = await client.PostAsync($"/api/layers/{key}?version=v2&filters=active:bool", broken))
             Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        while ((await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}", timeout.Token))!.Status != "failed")
-            await Task.Delay(20, timeout.Token);
+        await TestWait.UntilAsync(async () =>
+            (await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}"))!.Status == LayerState.failed, $"{key} to fail");
 
         var filter = Assert.Single((await FiltersAsync($"/api/tiles/layer/{key}/filters")).EnumerateArray());
         Assert.Equal("origin", filter.GetProperty("name").GetString());
@@ -247,14 +247,14 @@ public class LayerFilterIntegrationTests(PostgisApiFactory factory)
     {
         var key = Key();
         await IngestAsync(key, "active:bool,origin:enum", Station("a", "A22", true), Station("b", "B", true, 11.3501));
-        var store = factory.Services.GetRequiredService<LayerStore>();
+        var gate = factory.Services.GetRequiredService<RenderGate>();
         var path = $"/api/tiles/layer/{key}/{LowTile}.pbf";
 
         (await TileAsync(path, "origin:B|A22;active:true")).Dispose();
-        var renders = store.TileRenders;
+        var renders = gate.Renders;
         (await TileAsync(path, "active:true;origin:A22|B|A22")).Dispose();
 
-        Assert.Equal(renders, store.TileRenders);
+        Assert.Equal(renders, gate.Renders);
     }
 
     [Fact]
@@ -276,14 +276,69 @@ public class LayerFilterIntegrationTests(PostgisApiFactory factory)
         await using (var hold = new NpgsqlCommand("LOCK TABLE layer, layer_feature IN ACCESS SHARE MODE", reader, transaction))
             await hold.ExecuteNonQueryAsync();
 
-        using var store = new LayerStore(factory.Services.GetRequiredService<IConfiguration>());
+        var migrator = new LayerMigrator(factory.Services.GetRequiredService<NpgsqlDataSource>(), NullLogger<LayerMigrator>.Instance);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await store.InitializeAsync(timeout.Token);
+        await migrator.StartAsync(timeout.Token);
 
         await using var locks = new NpgsqlCommand("""
             SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND relation IN ('layer'::regclass, 'layer_feature'::regclass)
             """, reader, transaction);
         Assert.Equal(0L, await locks.ExecuteScalarAsync());
         await transaction.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task APendingMigrationGivesUpALockItWaitsForAndRetriesUntilItIsFree()
+    {
+        var admin = Environment.GetEnvironmentVariable("GEO_TEST_CONNECTION")!;
+        var database = "geo_migrate_" + Guid.NewGuid().ToString("N");
+        await using (var create = new NpgsqlConnection(admin))
+        {
+            await create.OpenAsync();
+            await new NpgsqlCommand($"CREATE DATABASE {database}", create).ExecuteNonQueryAsync();
+        }
+        try
+        {
+            await using var dataSource = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(admin) { Database = database }.ConnectionString);
+            var logger = new ListLogger<LayerMigrator>();
+            await new LayerMigrator(dataSource, logger).StartAsync(default);
+            await dataSource.CreateCommand("""
+                DELETE FROM layer_migration WHERE name = '003_layer_loader.sql';
+                ALTER TABLE layer DROP COLUMN loader, DROP COLUMN heartbeat_at;
+                """).ExecuteNonQueryAsync();
+
+            await using var reader = await dataSource.OpenConnectionAsync();
+            await using var transaction = await reader.BeginTransactionAsync();
+            await new NpgsqlCommand("LOCK TABLE layer IN ACCESS SHARE MODE", reader, transaction).ExecuteNonQueryAsync();
+            var migrating = new LayerMigrator(dataSource, logger).StartAsync(default);
+            await TestWait.UntilAsync(() => logger.Count > 0, "the migration to give up its first lock wait");
+            await transaction.RollbackAsync();
+            await migrating.WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(2L, await dataSource.CreateCommand(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'layer' AND column_name IN ('loader', 'heartbeat_at')")
+                .ExecuteScalarAsync());
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using var drop = new NpgsqlConnection(admin);
+            await drop.OpenAsync();
+            await new NpgsqlCommand($"DROP DATABASE IF EXISTS {database} WITH (FORCE)", drop).ExecuteNonQueryAsync();
+        }
+    }
+
+    private sealed class ListLogger<T> : ILogger<T>
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Interlocked.Increment(ref _count);
     }
 }

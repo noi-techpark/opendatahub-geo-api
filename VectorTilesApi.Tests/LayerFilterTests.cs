@@ -51,7 +51,7 @@ public class LayerFilterTests
     public void SummaryKeepsTheMostFrequentValuesAndCountsTheRestAsOther()
     {
         var counts = Enumerable.Range(0, 250).Select(i => new LayerFilterValue($"v{i:D3}", i < 10 ? 5 : 1));
-        var summary = LayerFilterDeclarations.Summarize("origin", "enum", counts);
+        var summary = LayerFilterDeclarations.Summarize("origin", LayerFilterType.Enum, counts);
         Assert.Equal(LayerFilterDeclarations.MaxValues, summary.Values.Count);
         Assert.Equal("v000", summary.Values[0].Value);
         Assert.Equal(5, summary.Values[9].Count);
@@ -62,7 +62,7 @@ public class LayerFilterTests
     [Fact]
     public void BoolSummaryListsOnlyTrueAndFalse()
     {
-        var summary = LayerFilterDeclarations.Summarize("active", "bool",
+        var summary = LayerFilterDeclarations.Summarize("active", LayerFilterType.Bool,
             [new("true", 3), new("false", 1), new("yes", 2), new("true", 1)]);
         Assert.Equal(new[] { ("true", 4L), ("false", 1L) }, summary.Values.Select(v => (v.Value, v.Count)));
         Assert.Equal(2, summary.Other);
@@ -117,19 +117,41 @@ public class LayerFilterTests
     }
 
     [Fact]
-    public void QueryFiltersTheLayerSourceBeforeClustering()
+    public void FilterTypesDeclareTheirValuesAndMerge()
     {
-        foreach (var query in new[]
-        {
-            VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12, null, 2),
-            VectorTileService.CreateLayersTileQuery(null, AllowedOperationMode.points, true, 12, null, 2)
-        })
-        {
-            var source = query[..query.IndexOf("), bounds AS (", StringComparison.Ordinal)];
-            Assert.Contains("(f.props ->> @filter_name_0) = ANY(@filter_values_0)", source);
-            Assert.Contains("<> ALL(@filter_scope_1)", source);
-            Assert.DoesNotContain("@filter_name_2", query);
-        }
-        Assert.DoesNotContain("@filter_", VectorTileService.CreateLayerTileQuery(null, AllowedOperationMode.points, true, 12));
+        Assert.Equal(["bool", "enum"], LayerFilterType.All.Select(t => t.Name));
+        Assert.Same(LayerFilterType.Bool, LayerFilterType.Find("bool"));
+        Assert.Null(LayerFilterType.Find("range"));
+        Assert.True(LayerFilterType.Bool.Accepts("true"));
+        Assert.False(LayerFilterType.Bool.Accepts("yes"));
+        Assert.True(LayerFilterType.Enum.Accepts("yes"));
+        Assert.Equal(LayerFilterType.Bool, LayerFilterType.Merge([LayerFilterType.Bool, LayerFilterType.Bool]));
+        Assert.Equal(LayerFilterType.Enum, LayerFilterType.Merge([LayerFilterType.Bool, LayerFilterType.Enum]));
+    }
+
+    [Fact]
+    public void ADeclaredTypeOutsideTheRegistryIsRejected()
+    {
+        var (declarations, error) = LayerFilterDeclarations.Parse("active:range");
+        Assert.Null(declarations);
+        Assert.Contains("bool|enum", error);
+    }
+
+    [Fact]
+    public void MergedSummariesAddUpAndListOnlyWhatTheMergedTypeAccepts()
+    {
+        var merged = LayerFilterDeclarations.Merge(
+        [
+            new LayerFilterSummary("active", "bool", [new("true", 3), new("false", 1)], 0),
+            new LayerFilterSummary("active", "enum", [new("true", 2), new("maybe", 5)], 1),
+            new LayerFilterSummary("lit", "bool", [new("true", 1)], 0),
+            new LayerFilterSummary("lit", "bool", [new("false", 2)], 0)
+        ]);
+
+        var active = merged.Filters[0];
+        Assert.Equal(("active", "enum", 1L), (active.Name, active.Type, active.Other));
+        Assert.Equal([new LayerFilterValue("maybe", 5), new("true", 5), new("false", 1)], active.Values);
+        Assert.Equal(("lit", "bool"), (merged.Filters[1].Name, merged.Filters[1].Type));
+        Assert.Equal([new LayerFilterValue("false", 2), new("true", 1)], merged.Filters[1].Values);
     }
 }

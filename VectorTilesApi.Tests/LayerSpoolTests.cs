@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 using System.Security.Cryptography;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
-using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -14,12 +13,13 @@ public sealed class LayerSpoolTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "geo-spool-test-" + Guid.NewGuid().ToString("N"));
 
-    private LayerSpool Spool(long? maxBodyBytes = null) => new(new ConfigurationBuilder()
-        .AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["GEO_INGEST_SPOOL_DIR"] = _directory,
-            ["GEO_INGEST_MAX_BODY_BYTES"] = maxBodyBytes?.ToString()
-        }).Build(), NullLogger<LayerSpool>.Instance);
+    private LayerSpool Spool(long? maxBodyBytes = null)
+    {
+        var options = new LayerOptions { SpoolDirectory = _directory };
+        if (maxBodyBytes != null)
+            options.MaxBodyBytes = maxBodyBytes.Value;
+        return new LayerSpool(options, NullLogger<LayerSpool>.Instance);
+    }
 
     private string[] Files() => Directory.Exists(_directory) ? Directory.GetFiles(_directory) : [];
 
@@ -72,22 +72,26 @@ public sealed class LayerSpoolTests : IDisposable
     }
 
     [Fact]
-    public void ResetRemovesLeftoverSpoolFiles()
+    public void ClaimingRemovesLeftoverSpoolFiles()
     {
         Directory.CreateDirectory(_directory);
         File.WriteAllText(Path.Combine(_directory, "stale.geojsonseq"), "{}");
-        Spool().Reset();
-        Assert.Empty(Files());
+        using var spool = Spool();
+        spool.Claim();
+        Assert.Equal([Path.Combine(_directory, LayerSpool.LockFile)], Files());
     }
 
-    [Theory]
-    [InlineData("0")]
-    [InlineData("-1")]
-    public void NonPositiveLimitIsRejected(string limit)
+    [Fact]
+    public void ASecondInstanceCannotClaimTheDirectoryUntilTheFirstReleasesIt()
     {
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["GEO_INGEST_MAX_BODY_BYTES"] = limit }).Build();
-        Assert.Throws<InvalidOperationException>(() => new LayerSpool(configuration, NullLogger<LayerSpool>.Instance));
+        var first = Spool();
+        first.Claim();
+        using var second = Spool();
+
+        var error = Assert.Throws<InvalidOperationException>(second.Claim);
+        Assert.Contains("GEO_INGEST_SPOOL_DIR", error.Message);
+        first.Dispose();
+        second.Claim();
     }
 
     public void Dispose()

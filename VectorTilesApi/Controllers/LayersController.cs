@@ -2,27 +2,28 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Net.Http.Headers;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.OpenApi;
-using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 
 namespace OpenDataHubVectorTileApi.Controllers;
 
 [ApiController]
 [Route("api/layers")]
-public class LayersController(LayerStore store, LayerIngestService ingest, LayerSpool spool,
-    IConfiguration configuration) : ControllerBase
+public class LayersController(LayerRepository layers, LayerIngestService ingest, LayerSpool spool) : ControllerBase
 {
     public const string GeoJsonSeqMediaType = "application/geo+json-seq";
     private const int MaxVersionLength = 256;
 
-    /// <summary>Spools the GeoJSONSeq body to disk and loads it in the background.</summary>
+    /// <summary>
+    /// Spools the GeoJSONSeq body to disk and loads it in the background. While this instance holds as many loads as
+    /// it may, the request waits before its body is read.
+    /// </summary>
     [HttpPost("{key}")]
+    [RequireIngestToken]
     [StreamedRequestBody(GeoJsonSeqMediaType, "version")]
     [ProducesResponseType<LayerStatus>(StatusCodes.Status202Accepted)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
@@ -32,10 +33,8 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
     public async Task<IActionResult> Post(string key, [FromQuery] string? version, [FromQuery] string? filters,
         CancellationToken cancellationToken)
     {
-        if (!IsAuthorized())
-            return Unauthorized();
         if (!LayerKey.IsValid(key))
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: "key must match [a-z0-9.-]{1,128}.");
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: LayerKey.Rule);
         if (string.IsNullOrWhiteSpace(version) || version.Length > MaxVersionLength || version.Any(char.IsControl))
             return Problem(statusCode: StatusCodes.Status400BadRequest,
                 detail: $"version must be a non-empty query parameter of at most {MaxVersionLength} printable characters.");
@@ -50,6 +49,7 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         if (HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
             limit.MaxRequestBodySize = spool.MaxBodyBytes;
 
+        var admission = await ingest.AdmitAsync(cancellationToken);
         string path;
         try
         {
@@ -57,15 +57,18 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
             if (length == 0)
             {
                 spool.Delete(path);
+                admission.Dispose();
                 return Problem(statusCode: StatusCodes.Status400BadRequest, detail: "The request body is empty.");
             }
         }
-        catch (Exception ex) when (ex is BodyTooLargeException ||
-                                   ex is BadHttpRequestException { StatusCode: StatusCodes.Status413PayloadTooLarge })
+        catch (Exception ex)
         {
-            return BodyTooLarge();
+            admission.Dispose();
+            if (ex is BodyTooLargeException or BadHttpRequestException { StatusCode: StatusCodes.Status413PayloadTooLarge })
+                return BodyTooLarge();
+            throw;
         }
-        var status = await ingest.IngestAsync(key, version, path, declarations, cancellationToken);
+        var status = await ingest.IngestAsync(admission, key, version, path, declarations, cancellationToken);
         return AcceptedAtAction(nameof(Get), new { key }, status);
     }
 
@@ -73,18 +76,17 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
     public async Task<IActionResult> Get(string key, CancellationToken cancellationToken)
     {
         if (!LayerKey.IsValid(key))
-            return BadRequest("key must match [a-z0-9.-]{1,128}.");
-        var status = await store.GetAsync(key, cancellationToken);
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: LayerKey.Rule);
+        var status = await layers.GetAsync(key, cancellationToken);
         return status == null ? NotFound() : Ok(status);
     }
 
     [HttpDelete("{key}")]
+    [RequireIngestToken]
     public async Task<IActionResult> Delete(string key, CancellationToken cancellationToken)
     {
-        if (!IsAuthorized())
-            return Unauthorized();
         if (!LayerKey.IsValid(key))
-            return BadRequest("key must match [a-z0-9.-]{1,128}.");
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: LayerKey.Rule);
         await ingest.DeleteAsync(key, cancellationToken);
         return NoContent();
     }
@@ -98,15 +100,4 @@ public class LayersController(LayerStore store, LayerIngestService ingest, Layer
         MediaTypeHeaderValue.TryParse(contentType, out var mediaType) &&
         mediaType.MediaType.Equals(GeoJsonSeqMediaType, StringComparison.OrdinalIgnoreCase) &&
         (!mediaType.Charset.HasValue || mediaType.Charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
-
-    private bool IsAuthorized()
-    {
-        var expected = configuration["GEO_INGEST_TOKEN"];
-        var header = Request.Headers.Authorization.ToString();
-        if (string.IsNullOrEmpty(expected) || !header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-            return false;
-        var providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(header[7..]));
-        var expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
-        return CryptographicOperations.FixedTimeEquals(providedHash, expectedHash);
-    }
 }

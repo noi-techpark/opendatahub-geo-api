@@ -12,5 +12,6 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: http://+:80
       ASPNETCORE_PG_CONNECTION: ${PG_CONNECTION}      
+      GEO_INGEST_ENABLED: "false"
     ports:
       - "5023:80"

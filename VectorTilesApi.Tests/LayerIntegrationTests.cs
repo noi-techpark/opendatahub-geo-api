@@ -10,8 +10,10 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using OpenDataHubVectorTileApi.Controllers;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -39,18 +41,17 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         geometry = new { type = "Point", coordinates = new[] { 11.35, 46.5 } }
     });
 
-    private async Task<LayerStatus> WaitAsync(HttpClient client, string key, string expected, int seconds = 15)
+    private static async Task<LayerStatus> WaitAsync(HttpClient client, string key, LayerState expected, int seconds = 15)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
-        while (true)
+        LayerStatus? status = null;
+        await TestWait.UntilAsync(async () =>
         {
-            var status = await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}", timeout.Token);
-            if (status!.Status == expected)
-                return status;
-            if (status.Status == "failed" && expected != "failed")
+            status = await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}");
+            if (status!.Status == LayerState.failed && expected != LayerState.failed)
                 Assert.Fail(status.Error);
-            await Task.Delay(20, timeout.Token);
-        }
+            return status.Status == expected;
+        }, $"{key} to be {expected}", seconds);
+        return status!;
     }
 
     private static HttpContent Body(string sequence) => new StringContent(sequence, Encoding.UTF8, GeoJsonSeq);
@@ -76,17 +77,12 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.EndsWith($"/api/layers/{key}", response.Headers.Location?.ToString());
         var status = (await response.Content.ReadFromJsonAsync<LayerStatus>())!;
-        Assert.Equal("loading", status.Status);
+        Assert.Equal(LayerState.loading, status.Status);
         Assert.Equal(version, status.Version);
         return status;
     }
 
-    private async Task AssertSpoolEmptyAsync()
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        while (factory.SpoolFiles().Length > 0)
-            await Task.Delay(20, timeout.Token);
-    }
+    private Task AssertSpoolEmptyAsync() => TestWait.UntilAsync(() => factory.SpoolFiles().Length == 0, "an empty spool");
 
     private static async Task AssertProblemAsync(HttpResponseMessage response, HttpStatusCode expected)
     {
@@ -102,7 +98,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
     {
         using var response = await client.GetAsync($"/api/tiles/layer/{key}/14/8708/5795.pbf{query}");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("application/x-protobuf", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(LayerTilesController.MvtMediaType, response.Content.Headers.ContentType?.MediaType);
         return await response.Content.ReadAsByteArrayAsync();
     }
 
@@ -119,7 +115,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
             """;
         await IngestAsync(client, key, "\u001e" + string.Join("\n", Point("one"), Point("two"),
             Point("other", "stations"), line, polygon), "v1");
-        var status = await WaitAsync(client, key, "ready");
+        var status = await WaitAsync(client, key, LayerState.ready);
         Assert.Equal("v1", status.Version);
         Assert.Equal(5, status.FeatureCount);
         Assert.Equal(new[] { "areas", "shapes", "stations", "stops" }, status.Layers);
@@ -157,10 +153,26 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
     }
 
     [Fact]
+    public async Task WithoutASelectorDataIsTheNamePropertyAndNothingElse()
+    {
+        using var client = Client();
+        var key = Key();
+        var named = """{"type":"Feature","id":"named","properties":{"layer":"stops","name":"Central","Shortname":"C"},"geometry":{"type":"Point","coordinates":[11.35,46.5]}}""";
+        var unnamed = """{"type":"Feature","id":"unnamed","properties":{"layer":"stations","Shortname":"S"},"geometry":{"type":"Point","coordinates":[11.35,46.5]}}""";
+        await IngestAsync(client, key, named + "\n" + unnamed, "v1");
+        await WaitAsync(client, key, LayerState.ready);
+
+        var layers = MvtReader.ReadLayers(await TileAsync(client, key));
+
+        Assert.Equal("Central", Assert.Single(layers["stops"])["data"]);
+        Assert.False(Assert.Single(layers["stations"]).ContainsKey("data"));
+    }
+
+    [Fact]
     public async Task VersionSwapRetainsOldDataRejectsStaleRequestsAndSupportsSameVersion()
     {
         using var client = Client();
-        var store = factory.Services.GetRequiredService<LayerStore>();
+        var store = factory.Layers;
         var key = Key();
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
@@ -173,7 +185,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         Assert.True(await store.AppendAsync(key, "failed-version", second, await ParseAsync(Point("partial")), default));
         Assert.Equal("old", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
         await store.FailAsync(key, second, "fixture failure", default);
-        Assert.Equal("failed", (await store.GetAsync(key, default))!.Status);
+        Assert.Equal(LayerState.failed, (await store.GetAsync(key, default))!.Status);
         Assert.Equal("old", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
         await store.BeginAsync(key, "same-version", winner, [], default);
         Assert.False(await store.AppendAsync(key, "obsolete", second, features, default));
@@ -182,7 +194,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         Assert.True(await store.PublishAsync(key, winner, default));
         await store.FailAsync(key, second, "stale failure", default);
         var status = await store.GetAsync(key, default);
-        Assert.Equal("ready", status!.Status);
+        Assert.Equal(LayerState.ready, status!.Status);
         Assert.Equal("same-version", status.Version);
         Assert.Equal("new", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
         Assert.Equal(1, await FeatureCountAsync(key));
@@ -196,14 +208,12 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         using var client = Client();
         var key = Key();
         await IngestAsync(client, key, Point("old"), "v1");
-        await WaitAsync(client, key, "ready");
+        await WaitAsync(client, key, LayerState.ready);
         HeldAtEndStream? held = null;
         factory.WrapNextSpool(spool => held = new HeldAtEndStream(spool));
         await IngestAsync(client, key, string.Join("\n", Enumerable.Range(0, 300).Select(i => Point($"partial-{i}"))) + "\n", "v2");
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
-            while (held == null)
-                await Task.Delay(20, timeout.Token);
-        await held.Held.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        await TestWait.UntilAsync(() => held != null, "the load to open its spool");
+        await held!.Held.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.True(await FeatureCountAsync(key) >= 257);
         Assert.Equal("old", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
         if (delete)
@@ -211,7 +221,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         else
         {
             await IngestAsync(client, key, Point("winner"), "v3");
-            Assert.Equal("v3", (await WaitAsync(client, key, "ready")).Version);
+            Assert.Equal("v3", (await WaitAsync(client, key, LayerState.ready)).Version);
         }
         await held.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await AssertSpoolEmptyAsync();
@@ -233,10 +243,10 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         using var client = Client();
         var key = Key();
         await IngestAsync(client, key, Point("old"), "v1");
-        await WaitAsync(client, key, "ready");
+        await WaitAsync(client, key, LayerState.ready);
         var source = string.Join("\n", Enumerable.Range(0, 300).Select(i => Point($"partial-{i}"))) + "\nnot-json";
         await IngestAsync(client, key, source, "v2");
-        var failed = await WaitAsync(client, key, "failed");
+        var failed = await WaitAsync(client, key, LayerState.failed);
         Assert.Contains("line 301", failed.Error);
         Assert.Equal(1, failed.FeatureCount);
         Assert.Equal(1, await FeatureCountAsync(key));
@@ -252,10 +262,10 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         var other = Key();
         var source = string.Join("\n", Enumerable.Range(0, 600).Select(i => Point($"feature-{i}")));
         await IngestAsync(client, key, source, "large");
-        Assert.Equal(600, (await WaitAsync(client, key, "ready")).FeatureCount);
+        Assert.Equal(600, (await WaitAsync(client, key, LayerState.ready)).FeatureCount);
         Assert.Equal(600, await FeatureCountAsync(key));
         await IngestAsync(client, other, Point("separate"), "other");
-        await WaitAsync(client, other, "ready");
+        await WaitAsync(client, other, LayerState.ready);
         Assert.Equal("separate", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, other)))["id"]);
         var features = MvtReader.ReadFeatures(await TileAsync(client, key, "?enableclustering=false"));
         Assert.Equal(600, features.Count);
@@ -272,7 +282,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         var source = duplicate ? Point("same") + "\n" + Point("same") :
             """{"type":"Feature","id":1,"properties":{"layer":"stops"},"geometry":{"type":"NoSuchGeometry","coordinates":[]}}""";
         await IngestAsync(client, key, source, "bad");
-        Assert.NotNull((await WaitAsync(client, key, "failed")).Error);
+        Assert.NotNull((await WaitAsync(client, key, LayerState.failed)).Error);
         Assert.Equal(0, await FeatureCountAsync(key));
         Assert.Equal(HttpStatusCode.NoContent, (await client.GetAsync($"/api/tiles/layer/{key}/0/0/0.pbf")).StatusCode);
     }
@@ -283,7 +293,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         using var client = Client();
         var key = Key();
         await IngestAsync(client, key, "\u001e\n\n", "empty");
-        var status = await WaitAsync(client, key, "ready");
+        var status = await WaitAsync(client, key, LayerState.ready);
         Assert.Equal(0, status.FeatureCount);
         Assert.Null(status.Bounds);
         Assert.Empty(status.Layers);
@@ -297,9 +307,9 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         var key = Key();
         var sequence = string.Join("\n", Point("a"), Point("b"), Point("c", "stations"));
         await IngestAsync(client, key, sequence, "v1");
-        var first = await WaitAsync(client, key, "ready");
+        var first = await WaitAsync(client, key, LayerState.ready);
         await IngestAsync(client, key, sequence, "v1");
-        var second = await WaitAsync(client, key, "ready");
+        var second = await WaitAsync(client, key, LayerState.ready);
         Assert.Equal(first.Version, second.Version);
         Assert.Equal(first.FeatureCount, second.FeatureCount);
         Assert.Equal(first.Bounds, second.Bounds);
@@ -320,9 +330,8 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         await body.Held.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         // The request is still open, so a spool this size can only come from incremental writes.
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
-            while (factory.SpoolFiles().Sum(f => new FileInfo(f).Length) < holdAfter - 256 * 1024)
-                await Task.Delay(20, timeout.Token);
+        await TestWait.UntilAsync(() => factory.SpoolFiles().Sum(f => new FileInfo(f).Length) >= holdAfter - 256 * 1024,
+            "the spool to grow while the request is open");
         Assert.False(post.IsCompleted);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/layers/{key}")).StatusCode);
 
@@ -330,7 +339,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         using var response = await post;
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.True(body.Produced > 2 * holdAfter);
-        Assert.Equal(features, (await WaitAsync(client, key, "ready", 120)).FeatureCount);
+        Assert.Equal(features, (await WaitAsync(client, key, LayerState.ready, 120)).FeatureCount);
         Assert.Equal(features, await FeatureCountAsync(key));
         await AssertSpoolEmptyAsync();
     }
@@ -341,7 +350,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         using var client = Client();
         var key = Key();
         await IngestAsync(client, key, Point("old"), "v1");
-        await WaitAsync(client, key, "ready");
+        await WaitAsync(client, key, LayerState.ready);
         using var body = new GeneratedSequenceStream(10_000, 256 * 1024);
         using var abort = new CancellationTokenSource();
         var post = PostAsync(client, key, "v2", Body(body), abort.Token);
@@ -350,7 +359,7 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => post);
         await AssertSpoolEmptyAsync();
         var status = (await client.GetFromJsonAsync<LayerStatus>($"/api/layers/{key}"))!;
-        Assert.Equal("ready", status.Status);
+        Assert.Equal(LayerState.ready, status.Status);
         Assert.Equal("v1", status.Version);
         Assert.Equal("old", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
     }
@@ -436,13 +445,13 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
         var body = new ByteArrayContent(Encoding.UTF8.GetBytes(Point("a")));
         body.Headers.ContentType = MediaTypeHeaderValue.Parse("application/geo+json-seq; charset=UTF-8");
         await IngestAsync(client, key, body, "v1");
-        Assert.Equal(1, (await WaitAsync(client, key, "ready")).FeatureCount);
+        Assert.Equal(1, (await WaitAsync(client, key, LayerState.ready)).FeatureCount);
     }
 
     [Theory]
     [InlineData("/api/layers/Bad_key")]
     [InlineData("/api/tiles/layer/Bad_key/0/0/0.pbf")]
-    [InlineData("/api/tiles/layer/good/23/0/0.pbf")]
+    [InlineData("/api/tiles/layer/good/25/0/0.pbf")]
     [InlineData("/api/tiles/layer/good/2/4/0.pbf")]
     [InlineData("/api/tiles/layer/good/2/0/-1.pbf")]
     [InlineData("/api/tiles/layer/good/0/0/0.pbf?operationmode=99")]
@@ -452,27 +461,6 @@ public class LayerIntegrationTests(PostgisApiFactory factory)
     {
         using var client = Client(false);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(path)).StatusCode);
-    }
-
-    [Fact]
-    public async Task StartupRecoveryKeepsActiveVersionAndCleansInterruptedLoad()
-    {
-        using var client = Client();
-        var store = factory.Services.GetRequiredService<LayerStore>();
-        var key = Key();
-        var ready = Guid.NewGuid();
-        var interrupted = Guid.NewGuid();
-        await store.BeginAsync(key, "ready", ready, [], default);
-        await store.AppendAsync(key, "ready", ready, await ParseAsync(Point("old")), default);
-        await store.PublishAsync(key, ready, default);
-        await store.BeginAsync(key, "interrupted", interrupted, [], default);
-        await store.AppendAsync(key, "interrupted", interrupted, await ParseAsync(Point("partial")), default);
-        await store.InitializeAsync(default);
-        var status = await store.GetAsync(key, default);
-        Assert.Equal("failed", status!.Status);
-        Assert.Contains("restart", status.Error);
-        Assert.Equal(1, await FeatureCountAsync(key));
-        Assert.Equal("old", Assert.Single(MvtReader.ReadFeatures(await TileAsync(client, key)))["id"]);
     }
 
     private async Task<long> FeatureCountAsync(string key)

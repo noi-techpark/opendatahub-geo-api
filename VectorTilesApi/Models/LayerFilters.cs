@@ -3,15 +3,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace OpenDataHubVectorTileApi.Models;
 
 /// <summary>
-/// A filterable attribute of a layer version: its name, <c>bool</c> or <c>enum</c>, and the MVT layers whose features
-/// carry it. <see cref="Layers"/> is null in a declaration that names no layer, which means every layer of the version.
+/// A filterable attribute of a layer version: its name, the name of its <see cref="LayerFilterType"/>, and the MVT
+/// layers whose features carry it. <see cref="Layers"/> is null in a declaration that names no layer, which means
+/// every layer of the version.
 /// </summary>
-public sealed record LayerFilterDeclaration(string Name, string Type, string[]? Layers);
+public sealed record LayerFilterDeclaration(string Name, string Type, string[]? Layers)
+{
+    [JsonIgnore]
+    public LayerFilterType FilterType => LayerFilterType.Of(Type);
+}
 
 public sealed record LayerFilterValue(string Value, long Count);
 
@@ -20,13 +26,8 @@ public sealed record LayerFilterSummary(string Name, string Type, IReadOnlyList<
 
 public sealed record LayerFilters(IReadOnlyList<LayerFilterSummary> Filters);
 
-/// <summary>A tile filter names an attribute that no layer of the request declares.</summary>
-public sealed class LayerFilterException(string message) : Exception(message);
-
-public static partial class LayerFilterDeclarations
+public static class LayerFilterDeclarations
 {
-    public const string Bool = "bool";
-    public const string Enum = "enum";
     public const int MaxEntries = 32;
     public const int MaxNames = 16;
 
@@ -38,10 +39,9 @@ public static partial class LayerFilterDeclarations
     /// <summary>Longest value listed, in characters; the features of a longer one add up in <c>other</c>.</summary>
     public const int MaxValueLength = 256;
 
-    [GeneratedRegex(@"\A(?<name>[A-Za-z0-9_]{1,64}):(?<type>bool|enum)(:(?<layer>[A-Za-z0-9_-]{1,64}))?\z")]
-    private static partial Regex EntryRegex();
-
-    public const string Pattern = "^[A-Za-z0-9_]{1,64}:(bool|enum)(:[A-Za-z0-9_-]{1,64})?(,[A-Za-z0-9_]{1,64}:(bool|enum)(:[A-Za-z0-9_-]{1,64})?)*$";
+    private static readonly Regex EntryRegex = new(
+        $@"\A(?<name>[A-Za-z0-9_]{{1,64}}):(?<type>{LayerFilterType.NameAlternation})(:(?<layer>[A-Za-z0-9_-]{{1,64}}))?\z",
+        RegexOptions.Compiled);
 
     /// <summary>
     /// Parses <c>name:type[:layer],…</c>. Entries of one name merge their layers; an entry without a layer covers
@@ -59,9 +59,9 @@ public static partial class LayerFilterDeclarations
         var byName = new Dictionary<string, (string Type, HashSet<string>? Layers)>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
-            var match = EntryRegex().Match(entry);
+            var match = EntryRegex.Match(entry);
             if (!match.Success)
-                return (null, $"filters entry '{entry}' is not name:bool|enum[:layer].");
+                return (null, $"filters entry '{entry}' is not name:{LayerFilterType.NameAlternation}[:layer].");
             var name = match.Groups["name"].Value;
             if (name == "layer")
                 return (null, "filters cannot declare layer: it names a feature's MVT layer and is not stored as a property.");
@@ -88,17 +88,28 @@ public static partial class LayerFilterDeclarations
     }
 
     /// <summary>
-    /// Keeps the most frequent values, ties by value, and folds the rest into <c>other</c>. A <c>bool</c> lists only
-    /// <c>true</c> and <c>false</c>.
+    /// Keeps the most frequent values the type accepts, ties by value, and folds the rest into <c>other</c>.
     /// </summary>
-    public static LayerFilterSummary Summarize(string name, string type, IEnumerable<LayerFilterValue> counts)
+    public static LayerFilterSummary Summarize(string name, LayerFilterType type, IEnumerable<LayerFilterValue> counts)
     {
         var ordered = counts.GroupBy(c => c.Value, StringComparer.Ordinal)
             .Select(g => new LayerFilterValue(g.Key, g.Sum(c => c.Count)))
             .OrderByDescending(c => c.Count).ThenBy(c => c.Value, StringComparer.Ordinal).ToList();
-        var listed = ordered.Where(c => type != Bool || c.Value is "true" or "false").Take(MaxValues).ToList();
-        return new LayerFilterSummary(name, type, listed, ordered.Sum(c => c.Count) - listed.Sum(c => c.Count));
+        var listed = ordered.Where(c => type.Accepts(c.Value)).Take(MaxValues).ToList();
+        return new LayerFilterSummary(name, type.Name, listed, ordered.Sum(c => c.Count) - listed.Sum(c => c.Count));
     }
+
+    /// <summary>
+    /// The filters of several keys as one: counts of the same attribute and value add up, and the type is the
+    /// merge of the declared types.
+    /// </summary>
+    public static LayerFilters Merge(IEnumerable<LayerFilterSummary> summaries) => new(summaries
+        .GroupBy(s => s.Name, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal)
+        .Select(g =>
+        {
+            var merged = Summarize(g.Key, LayerFilterType.Merge(g.Select(s => LayerFilterType.Of(s.Type))), g.SelectMany(s => s.Values));
+            return merged with { Other = merged.Other + g.Sum(s => s.Other) };
+        }).ToList());
 }
 
 public sealed record TileFilterClause(string Name, string[] Values);

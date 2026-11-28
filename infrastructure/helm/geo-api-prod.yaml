@@ -44,6 +44,8 @@ ingress:
 env:
   ASPNETCORE_URLS: "http://+:80"
   ASPNETCORE_ENVIRONMENT: "Production"
+  # Layer ingest needs GEO_INGEST_TOKEN; until it is set, this deployment serves tiles only.
+  GEO_INGEST_ENABLED: "false"
 
 # Filled in by the workflow from repository secrets.
 envSecret:

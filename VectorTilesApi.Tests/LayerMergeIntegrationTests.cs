@@ -9,6 +9,7 @@ using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -36,7 +37,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
 
     private async Task LoadAsync(string key, params string[] features)
     {
-        var store = factory.Services.GetRequiredService<LayerStore>();
+        var store = factory.Layers;
         var request = Guid.NewGuid();
         await store.BeginAsync(key, "v1", request, [], default);
         Assert.True(await store.AppendAsync(key, "v1", request, await ParseAsync(string.Join("\n", features)), default));
@@ -137,7 +138,7 @@ public class LayerMergeIntegrationTests(PostgisApiFactory factory)
         var known = Key();
         var loading = Key();
         await LoadAsync(known, Point("a1", "stops"));
-        var store = factory.Services.GetRequiredService<LayerStore>();
+        var store = factory.Layers;
         var request = Guid.NewGuid();
         await store.BeginAsync(loading, "v1", request, [], default);
         Assert.True(await store.AppendAsync(loading, "v1", request, await ParseAsync(Point("partial", "stops")), default));

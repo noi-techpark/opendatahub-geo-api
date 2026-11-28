@@ -6,15 +6,16 @@ using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 
 namespace OpenDataHubVectorTileApi.Controllers;
 
 [ApiController]
 [Route("api/tiles/layer")]
-public class LayerTilesController(LayerStore store, ILogger<LayerTilesController> logger) : ControllerBase
+public class LayerTilesController(LayerTiles tiles, LayerFilterStore filters, ILogger<LayerTilesController> logger)
+    : ControllerBase
 {
     public const string MvtMediaType = "application/vnd.mapbox-vector-tile";
-    private const int MaxMergedZoom = 24;
 
     private const string FilterDescription = "filter keeps the features whose attribute equals one of the listed values, " +
         "before clustering: `name:value|value;name:value`, values of one name ORed, names ANDed, `\\` escaping `\\`, `|`, `;` " +
@@ -24,35 +25,21 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
     [HttpGet("{key}/{z}/{x}/{y}.pbf")]
     [EndpointSummary("Get multi-layer MVT")]
     [EndpointDescription("The active version of one key, one MVT layer per layer name. " + FilterDescription)]
-    public async Task<IActionResult> Get(string key, int z, int x, int y, string? jsonselector = null,
+    [ProducesResponseType<byte[]>(StatusCodes.Status200OK, MvtMediaType)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status500InternalServerError, "application/problem+json")]
+    public Task<IActionResult> Get(string key, [Range(0, TileRequest.MaxZoom)] int z, [Range(0, int.MaxValue)] int x,
+        [Range(0, int.MaxValue)] int y, string? jsonselector = null,
         AllowedOperationMode operationmode = AllowedOperationMode.points, bool enableclustering = true,
-        int displaytracksonzoomlevel = 12, int clusterradius = ClusterOptions.DefaultRadius,
-        int clustermaxzoom = ClusterOptions.DefaultMaxZoom, string? filter = null, CancellationToken cancellationToken = default)
-    {
-        var clusterOptions = new ClusterOptions(clusterradius, clustermaxzoom);
-        if (!LayerKey.IsValid(key) || z is < 0 or > 22 || x < 0 || y < 0 || x >= (1 << z) || y >= (1 << z) ||
-            !Enum.IsDefined(operationmode) || displaytracksonzoomlevel is < 0 or > 22 ||
-            !clusterOptions.IsValid || !VectorTileService.IsValidLayerSelector(jsonselector))
-            return BadRequest("Invalid key, tile coordinates, operationmode, displaytracksonzoomlevel, clusterradius, clustermaxzoom or jsonselector.");
-        var (parsedFilter, filterError) = TileFilter.Parse(filter);
-        if (filterError != null)
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: filterError);
-        try
-        {
-            var tile = await store.GetTileAsync(key, z, x, y, jsonselector, operationmode,
-                enableclustering, displaytracksonzoomlevel, clusterOptions, parsedFilter, cancellationToken);
-            return tile.Length == 0 ? NoContent() : File(tile, "application/x-protobuf");
-        }
-        catch (LayerFilterException ex)
-        {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: ex.Message);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogError(ex, "Error generating layer tile for {Key}/{Z}/{X}/{Y}", key, z, x, y);
-            return StatusCode(500, "Error generating vector tile");
-        }
-    }
+        [Range(0, TileRequest.MaxTrackZoom)] int displaytracksonzoomlevel = TileRequest.DefaultTrackZoom,
+        [Range(ClusterOptions.MinRadius, ClusterOptions.MaxRadius)] int clusterradius = ClusterOptions.DefaultRadius,
+        [Range(ClusterOptions.MinMaxZoom, ClusterOptions.MaxMaxZoom)] int clustermaxzoom = ClusterOptions.DefaultMaxZoom,
+        string? filter = null, CancellationToken cancellationToken = default) =>
+        !LayerKey.IsValid(key)
+            ? Task.FromResult(BadKeys(LayerKey.Rule))
+            : TileAsync(TileRequest.Create([key], false, z, x, y, jsonselector, operationmode, enableclustering,
+                displaytracksonzoomlevel, clusterradius, clustermaxzoom, filter), cancellationToken);
 
     [HttpGet("{key}/filters")]
     [EndpointSummary("Get the filterable attributes of a layer")]
@@ -65,9 +52,9 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
     public async Task<IActionResult> GetFilters(string key, CancellationToken cancellationToken)
     {
         if (!LayerKey.IsValid(key))
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: "key must match [a-z0-9.-]{1,128}.");
-        var filters = await store.GetFiltersAsync(key, cancellationToken);
-        return filters == null ? Problem(statusCode: StatusCodes.Status404NotFound, detail: $"No layer {key}.") : Ok(filters);
+            return BadKeys(LayerKey.Rule);
+        var found = await filters.GetAsync(key, cancellationToken);
+        return found == null ? Problem(statusCode: StatusCodes.Status404NotFound, detail: $"No layer {key}.") : Ok(found);
     }
 
     [HttpGet("/api/tiles/layers/filters")]
@@ -81,10 +68,7 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
         CancellationToken cancellationToken)
     {
         var parsed = LayerKey.ParseList(keys);
-        if (parsed == null)
-            return Problem(statusCode: StatusCodes.Status400BadRequest,
-                detail: $"keys must be 1 to {LayerKey.MaxListLength} comma-separated keys matching [a-z0-9.-]{1,128}.");
-        return Ok(await store.GetMergedFiltersAsync(parsed, cancellationToken));
+        return parsed == null ? BadKeys(LayerKey.ListRule) : Ok(await filters.GetMergedAsync(parsed, cancellationToken));
     }
 
     [HttpGet("/api/tiles/layers/{z}/{x}/{y}.pbf")]
@@ -103,41 +87,36 @@ public class LayerTilesController(LayerStore store, ILogger<LayerTilesController
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status500InternalServerError, "application/problem+json")]
-    public async Task<IActionResult> GetMerged(
+    public Task<IActionResult> GetMerged(
         [Required, RegularExpression(LayerKey.ListPattern)] string keys,
-        [Range(0, MaxMergedZoom)] int z, [Range(0, int.MaxValue)] int x, [Range(0, int.MaxValue)] int y,
+        [Range(0, TileRequest.MaxZoom)] int z, [Range(0, int.MaxValue)] int x, [Range(0, int.MaxValue)] int y,
         string? jsonselector = null, AllowedOperationMode operationmode = AllowedOperationMode.points, bool enableclustering = true,
-        [Range(0, 22)] int displaytracksonzoomlevel = 12,
+        [Range(0, TileRequest.MaxTrackZoom)] int displaytracksonzoomlevel = TileRequest.DefaultTrackZoom,
         [Range(ClusterOptions.MinRadius, ClusterOptions.MaxRadius)] int clusterradius = ClusterOptions.DefaultRadius,
         [Range(ClusterOptions.MinMaxZoom, ClusterOptions.MaxMaxZoom)] int clustermaxzoom = ClusterOptions.DefaultMaxZoom,
-        string? filter = null, CancellationToken cancellationToken = default)
+        string? filter = null, CancellationToken cancellationToken = default) =>
+        LayerKey.ParseList(keys) is not { } parsed
+            ? Task.FromResult(BadKeys(LayerKey.ListRule))
+            : TileAsync(TileRequest.Create(parsed, true, z, x, y, jsonselector, operationmode, enableclustering,
+                displaytracksonzoomlevel, clusterradius, clustermaxzoom, filter), cancellationToken);
+
+    private IActionResult BadKeys(string rule) => Problem(statusCode: StatusCodes.Status400BadRequest, detail: rule);
+
+    private async Task<IActionResult> TileAsync((TileRequest? Request, string? Error) created, CancellationToken cancellationToken)
     {
-        var clusterOptions = new ClusterOptions(clusterradius, clustermaxzoom);
-        var parsed = LayerKey.ParseList(keys);
-        if (parsed == null)
-            return Problem(statusCode: StatusCodes.Status400BadRequest,
-                detail: $"keys must be 1 to {LayerKey.MaxListLength} comma-separated keys matching [a-z0-9.-]{1,128}.");
-        if (z is < 0 or > MaxMergedZoom || x < 0 || y < 0 || x >= (1 << z) || y >= (1 << z) ||
-            !Enum.IsDefined(operationmode) || displaytracksonzoomlevel is < 0 or > 22 ||
-            !clusterOptions.IsValid || !VectorTileService.IsValidLayerSelector(jsonselector))
-            return Problem(statusCode: StatusCodes.Status400BadRequest,
-                detail: "Invalid tile coordinates, operationmode, displaytracksonzoomlevel, clusterradius, clustermaxzoom or jsonselector.");
-        var (parsedFilter, filterError) = TileFilter.Parse(filter);
-        if (filterError != null)
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: filterError);
+        if (created.Request is not { } request)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: created.Error);
         try
         {
-            var tile = await store.GetMergedTileAsync(parsed, z, x, y, jsonselector, operationmode,
-                enableclustering, displaytracksonzoomlevel, clusterOptions, parsedFilter, cancellationToken);
+            var (tile, error) = await tiles.GetAsync(request, cancellationToken);
+            if (tile == null)
+                return Problem(statusCode: StatusCodes.Status400BadRequest, detail: error);
             return tile.Length == 0 ? NoContent() : File(tile, MvtMediaType);
-        }
-        catch (LayerFilterException ex)
-        {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, detail: ex.Message);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Error generating merged layer tile for {Keys}/{Z}/{X}/{Y}", keys, z, x, y);
+            logger.LogError(ex, "Error generating layer tile for {Keys}/{Z}/{X}/{Y}", string.Join(',', request.Keys),
+                request.Z, request.X, request.Y);
             return Problem(statusCode: StatusCodes.Status500InternalServerError, detail: "Error generating vector tile.");
         }
     }

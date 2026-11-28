@@ -59,6 +59,48 @@ public class LayerParserTests
     }
 
     [Fact]
+    public async Task ALineLongerThanTheLimitFailsBeforeItIsReadWhole()
+    {
+        var longLine = Feature("2").Replace("Central", new string('x', 5000));
+        using var body = new GeneratedThenLongStream(Encoding.UTF8.GetBytes(Feature("1") + "\n"), Encoding.UTF8.GetBytes(longLine));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+        {
+            await foreach (var _ in GeoJsonSequenceParser.ReadAsync(body, 1024)) { }
+        });
+        Assert.Contains("Line 2", error.Message);
+        Assert.True(body.Produced < 1024 + Feature("1").Length + 65536, $"{body.Produced} bytes read");
+    }
+
+    [Fact]
+    public async Task LinesUpToTheLimitAndAByteOrderMarkAreAccepted()
+    {
+        var line = Encoding.UTF8.GetBytes(Feature("1"));
+        using var stream = new MemoryStream([0xef, 0xbb, 0xbf, .. line, (byte)'\r', (byte)'\n', 0x1e, .. line]);
+        var features = new List<LayerFeature>();
+        await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream, line.Length + 4))
+            features.Add(feature);
+        Assert.Equal(2, features.Count);
+    }
+
+    /// <summary>A short line, then one line repeated without end; counts the bytes read.</summary>
+    private sealed class GeneratedThenLongStream(byte[] head, byte[] repeated) : ReadOnlyStream
+    {
+        public long Produced { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var size = Math.Min(buffer.Length, 512);
+            for (var i = 0; i < size; i++)
+            {
+                var position = Produced + i;
+                buffer.Span[i] = position < head.Length ? head[position] : repeated[(position - head.Length) % repeated.Length];
+            }
+            Produced += size;
+            return ValueTask.FromResult(size);
+        }
+    }
+
+    [Fact]
     public async Task ParserHonorsCancellation()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(Feature("1")));

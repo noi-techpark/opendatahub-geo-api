@@ -53,8 +53,6 @@ public partial class VectorTilesController : ControllerBase
     /// <param name="operationmode">points --> Display only points, tracks --> Display tracks only, --> pointsandtracks --> Display points and tracks (Default: points)</param>
     /// <param name="displaytracksonzoomlevel">zoom level when tracks are shown (default 12). Please use with caution service can be slow if zoom levels < 11 are used</param>
     /// <param name="enableclustering">Enable Clustering on Points, defaul: true</param>
-    /// <param name="clusterradius">Cluster size in 1/512 of a tile as MapLibre's clusterRadius, 10 to 200 (default 50)</param>
-    /// <param name="clustermaxzoom">Highest zoom level clustering points on a grid, 0 to 24 (default 16); above it only points at identical coordinates stay merged</param>
     /// <param name="begindate">Only Events taking place on or after this date (yyyy-MM-dd), only supported on type event</param>
     /// <param name="enddate">Only Events taking place on or before this date (yyyy-MM-dd), only supported on type event</param>
     /// <param name="active">Filter by Active state: true, false or null (active and inactive) (default: true), ignored on types without Active field</param>
@@ -79,9 +77,7 @@ public partial class VectorTilesController : ControllerBase
         DateTime? begindate = null,
         DateTime? enddate = null,
         string? active = "true",
-        string? publishedon = null,
-        int clusterradius = ClusterOptions.DefaultRadius,
-        int clustermaxzoom = ClusterOptions.DefaultMaxZoom
+        string? publishedon = null
         )
     {
         try
@@ -94,11 +90,7 @@ public partial class VectorTilesController : ControllerBase
             if (!TryParseActive(active, out var activefilter))
                 return BadRequest("active must be true, false or null");
 
-            var clusterOptions = new ClusterOptions(clusterradius, clustermaxzoom);
-            if (!clusterOptions.IsValid)
-                return BadRequest("clusterradius must be 10 to 200 and clustermaxzoom 0 to 24");
-
-            var tile = await GetVectorTilesFromService(type, z, x, y, !String.IsNullOrEmpty(idlist) ? idlist.Split(",").ToList() : null, source, tagfilter, jsonselector, operationmode, displaytracksonzoomlevel, enableclustering, begindate, enddate, activefilter, publishedon, clusterOptions);
+            var tile = await GetVectorTilesFromService(type, z, x, y, !String.IsNullOrEmpty(idlist) ? idlist.Split(",").ToList() : null, source, tagfilter, jsonselector, operationmode, displaytracksonzoomlevel, enableclustering, begindate, enddate, activefilter, publishedon);
 
             if (tile == null || tile.Length == 0)
             {
@@ -131,8 +123,6 @@ public partial class VectorTilesController : ControllerBase
     /// <param name="operationmode">points --> Display only points, tracks --> Display tracks only, --> pointsandtracks --> Display points and tracks (Default: points)</param>
     /// <param name="displaytracksonzoomlevel">zoom level when tracks are shown (default 12). Please use with caution service can be slow if zoom levels < 11 are used</param>
     /// <param name="enableclustering">Enable Clustering on Points, defaul: true</param>
-    /// <param name="clusterradius">Cluster size in 1/512 of a tile as MapLibre's clusterRadius, 10 to 200 (default 50)</param>
-    /// <param name="clustermaxzoom">Highest zoom level clustering points on a grid, 0 to 24 (default 16); above it only points at identical coordinates stay merged</param>
     /// <param name="begindate">Only Events taking place on or after this date (yyyy-MM-dd), only supported on type event</param>
     /// <param name="enddate">Only Events taking place on or before this date (yyyy-MM-dd), only supported on type event</param>
     /// <param name="active">Filter by Active state: true, false or null (active and inactive) (default: true), ignored on types without Active field</param>
@@ -157,9 +147,7 @@ public partial class VectorTilesController : ControllerBase
         DateTime? begindate = null,
         DateTime? enddate = null,
         string? active = "true",
-        string? publishedon = null,
-        int clusterradius = ClusterOptions.DefaultRadius,
-        int clustermaxzoom = ClusterOptions.DefaultMaxZoom
+        string? publishedon = null
         )
     {
         try
@@ -172,11 +160,7 @@ public partial class VectorTilesController : ControllerBase
             if (!TryParseActive(active, out var activefilter))
                 return BadRequest("active must be true, false or null");
 
-            var clusterOptions = new ClusterOptions(clusterradius, clustermaxzoom);
-            if (!clusterOptions.IsValid)
-                return BadRequest("clusterradius must be 10 to 200 and clustermaxzoom 0 to 24");
-
-            var tile = await GetVectorTilesFromService(type, z, x, y, idlist, source, tagfilter, jsonselector, operationmode, displaytracksonzoomlevel, enableclustering, begindate, enddate, activefilter, publishedon, clusterOptions);
+            var tile = await GetVectorTilesFromService(type, z, x, y, idlist, source, tagfilter, jsonselector, operationmode, displaytracksonzoomlevel, enableclustering, begindate, enddate, activefilter, publishedon);
 
             if (tile == null || tile.Length == 0)
             {
@@ -210,8 +194,7 @@ public partial class VectorTilesController : ControllerBase
         DateTime? begindate = null,
         DateTime? enddate = null,
         bool? active = true,
-        string? publishedon = null,
-        ClusterOptions? clusterOptions = null
+        string? publishedon = null
     )
     {
         var (geometry_column, geometry_center_column) = TranslateTypeString2GeoColumns(type);
@@ -232,8 +215,7 @@ public partial class VectorTilesController : ControllerBase
             begindate,
             enddate,
             active,
-            publishedon,
-            clusterOptions);
+            publishedon);
     }
 
     /// <summary>

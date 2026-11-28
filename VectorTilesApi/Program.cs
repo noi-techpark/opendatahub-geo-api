@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using Microsoft.Extensions.FileProviders;
 using OpenDataHubVectorTileApi.OpenApi;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 
 // Only load .env file if NOT running in Docker
 // Docker containers get environment variables from docker-compose.yml
@@ -43,10 +44,7 @@ builder.Services.AddResponseCompression();
 
 // Register the VectorTileService
 builder.Services.AddScoped<IVectorTileService, VectorTileService>();
-builder.Services.AddSingleton<LayerStore>();
-builder.Services.AddSingleton<LayerSpool>();
-builder.Services.AddSingleton<LayerIngestService>();
-builder.Services.AddHostedService(services => services.GetRequiredService<LayerIngestService>());
+builder.Services.AddLayers();
 
 // Add CORS if needed for web clients
 builder.Services.AddCors(options =>

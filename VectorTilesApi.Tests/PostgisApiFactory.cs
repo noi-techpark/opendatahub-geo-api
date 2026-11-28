@@ -8,7 +8,9 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
+using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
 namespace VectorTilesApi.Tests;
@@ -56,10 +58,46 @@ public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["GEO_TILE_CACHE_SECONDS"] = "60"
         }));
         builder.ConfigureServices(services => services.AddSingleton<LayerSpool>(provider => new WrappingSpool(this,
-            provider.GetRequiredService<IConfiguration>(), provider.GetRequiredService<ILogger<LayerSpool>>())));
+            provider.GetRequiredService<LayerOptions>(), provider.GetRequiredService<ILogger<LayerSpool>>())));
     }
 
-    public string[] SpoolFiles() => Directory.Exists(SpoolDirectory) ? Directory.GetFiles(SpoolDirectory) : [];
+    public LayerRepository Layers => Services.GetRequiredService<LayerRepository>();
+
+    /// <summary>The tile path with its own cache and render cap over this database, as a fresh instance has it.</summary>
+    public TileStack NewTiles(int cacheSeconds, long cacheBytes = 64L * 1024 * 1024, int renderConcurrency = 8) =>
+        new(Services.GetRequiredService<NpgsqlDataSource>(), Layers, cacheSeconds, cacheBytes, renderConcurrency);
+
+    public sealed class TileStack : IDisposable
+    {
+        public TileCache Cache { get; }
+        public RenderGate Gate { get; }
+        public LayerTiles Tiles { get; }
+
+        public TileStack(NpgsqlDataSource dataSource, LayerRepository layers, int cacheSeconds, long cacheBytes, int renderConcurrency)
+        {
+            Cache = new TileCache(TimeSpan.FromSeconds(cacheSeconds), cacheBytes);
+            Gate = new RenderGate(renderConcurrency, 100);
+            Tiles = new LayerTiles(layers, Cache, new LayerTileRenderer(dataSource, Gate));
+        }
+
+        /// <summary>A merged tile of <paramref name="keys"/> with the endpoint's defaults unless given.</summary>
+        public async Task<byte[]> MergedAsync(string[] keys, int z, int x, int y, string? jsonselector = null,
+            AllowedOperationMode mode = AllowedOperationMode.points, int trackZoom = TileRequest.DefaultTrackZoom,
+            ClusterOptions? clusterOptions = null, CancellationToken cancellationToken = default)
+        {
+            var options = clusterOptions ?? ClusterOptions.Default;
+            var (request, error) = TileRequest.Create(keys, true, z, x, y, jsonselector, mode, true, trackZoom,
+                options.Radius, options.MaxZoom, null);
+            Assert.Null(error);
+            var (tile, tileError) = await Tiles.GetAsync(request!, cancellationToken);
+            Assert.Null(tileError);
+            return tile!;
+        }
+
+        public void Dispose() => Cache.Dispose();
+    }
+
+    public string[] SpoolFiles() => Directory.Exists(SpoolDirectory) ? Directory.GetFiles(SpoolDirectory, "*.geojsonseq") : [];
 
     async Task IAsyncLifetime.DisposeAsync()
     {
@@ -73,8 +111,8 @@ public class PostgisApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             Directory.Delete(SpoolDirectory, true);
     }
 
-    private sealed class WrappingSpool(PostgisApiFactory factory, IConfiguration configuration, ILogger<LayerSpool> logger)
-        : LayerSpool(configuration, logger)
+    private sealed class WrappingSpool(PostgisApiFactory factory, LayerOptions options, ILogger<LayerSpool> logger)
+        : LayerSpool(options, logger)
     {
         public override Stream Open(string path)
         {

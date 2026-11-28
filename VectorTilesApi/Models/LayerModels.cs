@@ -2,12 +2,22 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace OpenDataHubVectorTileApi.Models;
 
-public record LayerStatus(string Key, string Version, string Status, long FeatureCount,
+public record LayerStatus(string Key, string Version, LayerState Status, long FeatureCount,
     double[]? Bounds, string[] Layers, string? Error);
+
+/// <summary>The state of a layer's latest version; the names are the values of the <c>status</c> column.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<LayerState>))]
+public enum LayerState
+{
+    loading,
+    ready,
+    failed
+}
 
 public static partial class LayerKey
 {
@@ -22,6 +32,11 @@ public static partial class LayerKey
     public const int MaxCountsLength = MaxListLength * (MaxLength + 2 + 1 + 19) + (MaxListLength - 1) + 2;
 
     public const string ListPattern = "^[a-z0-9.-]{1,128}(,[a-z0-9.-]{1,128})*$";
+
+    public const string Rule = "key must match [a-z0-9.-]{1,128}.";
+
+    public static readonly string ListRule =
+        $"keys must be 1 to {MaxListLength} comma-separated keys matching [a-z0-9.-]{{1,128}}.";
 
     public static bool IsValid(string? key) => key != null && KeyRegex().IsMatch(key);
 

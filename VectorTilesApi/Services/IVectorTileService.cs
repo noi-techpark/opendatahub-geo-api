@@ -25,7 +25,6 @@ public interface IVectorTileService
         DateTime? begindate = null,
         DateTime? enddate = null,
         bool? active = true,
-        string? publishedon = null,
-        ClusterOptions? clusterOptions = null
+        string? publishedon = null
         );
 }

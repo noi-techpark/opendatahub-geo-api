@@ -5,6 +5,7 @@ services:
       ASPNETCORE_URLS: http://+:80
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT}
       ASPNETCORE_PG_CONNECTION: ${PG_CONNECTION}    
+      GEO_INGEST_ENABLED: "false"
     restart: unless-stopped
     ports:
       - "${SERVER_PORT}:80"

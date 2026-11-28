@@ -161,17 +161,7 @@ Controls what geometry is rendered in the vector tile. Accepted values:
 **Default:** `true`  
 **Applies to:** `points`, `pointsandtracks`
 
-When `true`, nearby points are clustered into a single circle with a count label at lower zoom levels. Above `clustermaxzoom` (default 16) points are rendered individually; only points with identical coordinates stay merged.
-
----
-
-#### `clusterradius` and `clustermaxzoom`
-
-**Type:** `int`  
-**Default:** `50` (10 to 200) and `16` (0 to 24)  
-**Applies to:** all tile endpoints when clustering is enabled
-
-`clusterradius` has the meaning of MapLibre's `clusterRadius` (1/512 of a tile): larger values give fewer, larger clusters. `clustermaxzoom` is the highest zoom level that clusters points. The defaults match the OpenDataHub databrowser map.
+When `true`, nearby points are clustered into a single circle with a count label at lower zoom levels. Clustering is automatically disabled above zoom level 17, where all points are rendered individually.
 
 ---
 
@@ -279,27 +269,36 @@ initialize with config
 
 ## Server-Side Clustering
 
-Vector tiles use **grid clustering**: one `GROUP BY` over the cells of a grid laid over the tile (no pairwise distance search), so a tile of tens of thousands of points renders in well under a second.
+Vector tiles use **grid-based clustering** (PostGIS `ST_SnapToGrid`) for low and mid zoom levels.
 
-- A tile has `round(512 / (1.7 × clusterradius))` cells per edge (6 with the default radius of 50), aligned to the tile edges so that no cell spans two tiles. A tile counts only the points whose cell lies in it, so a point on a shared edge is counted once.
-- A cluster sits at the mean position of its members; a cell with one point returns that point unchanged. A MultiPoint is reduced to its centroid. The per-cell count and position come from an aggregate that never reads the properties; cells of up to 10 points are aggregated once more, directly from the points, for `members` and `data`. Output is ordered by `id`, so equal requests list their features in the same order.
-- Content-type tiles no longer merge markers closer than 12 px before the grid: points merge only inside a grid cell, or when their coordinates are identical above `clustermaxzoom`.
-- Zoom levels above `clustermaxzoom` (default 16) are not clustered; only points with identical coordinates stay merged.
-- Layer tiles are cached in memory for `GEO_TILE_CACHE_SECONDS` (default 60, `0` disables), keyed by the layer version and the settings that shape the tile; concurrent identical requests share one render, which is cancelled when the last caller leaves; `GEO_TILE_RENDER_CONCURRENCY` (default 8) caps the renders querying the database at once; tile connections use `jit=off` (see DOCUMENTATION.md for the PgBouncer caveat).
+```sql
+ST_SnapToGrid(
+    geom,
+    (@xmax - @xmin) /
+    CASE
+        WHEN @zoom < 8 THEN 16
+        WHEN @zoom < 12 THEN 32
+        ELSE 64
+    END
+)
+```
+- Lower zoom → larger grid → bigger clusters  
+- Higher zoom → smaller grid → finer clusters  
+- Clustering is disabled from zoom ≥ 17 (original points returned)  
 
 **Cluster feature properties:**
 
 - `count` → number of aggregated points  
 - `cluster` → `true` / `false`
-- `members` → JSON array of `{id, data}` when the cluster holds 2 to 10 points
 
 
 ## License
 
 MIT
+
 ## Generic layer ingest
 
-geo-api also loads arbitrary GeoJSONSeq, streamed as the body of `POST /api/layers/{key}?version={version}` (`Content-Type: application/geo+json-seq`), and serves them through `GET /api/tiles/layer/{key}/{z}/{x}/{y}.pbf`, or several keys merged into one tile through `GET /api/tiles/layers/{z}/{x}/{y}.pbf?keys={key},{key}`. An ingest may declare filterable properties (`filters=name:bool|enum[:layer],…`); their value counts are served at `GET /api/tiles/layer/{key}/filters` and the tiles accept `filter=name:value|value;name:value`, applied before clustering. Configure `GEO_INGEST_TOKEN` for authenticated ingest/delete requests and `PG_CONNECTION` (or `ConnectionStrings__PostgreSQL`) for geo-api's own PostGIS database. Ingest bodies are spooled to `GEO_INGEST_SPOOL_DIR` (default `<temp>/geo-api-ingest`) and limited by `GEO_INGEST_MAX_BODY_BYTES` (default 2 GiB). The embedded, idempotent layer migration runs at startup; the database must be reachable. Run one ingest service instance per geo database.
+geo-api also loads arbitrary GeoJSONSeq, streamed as the body of `POST /api/layers/{key}?version={version}` (`Content-Type: application/geo+json-seq`), and serves them through `GET /api/tiles/layer/{key}/{z}/{x}/{y}.pbf`, or several keys merged into one tile through `GET /api/tiles/layers/{z}/{x}/{y}.pbf?keys={key},{key}`. An ingest may declare filterable properties (`filters=name:bool|enum[:layer],…`); their value counts are served at `GET /api/tiles/layer/{key}/filters` and the tiles accept `filter=name:value|value;name:value`, applied before clustering. Configure `PG_CONNECTION` (or `ConnectionStrings__PostgreSQL`) for geo-api's own PostGIS database and `GEO_INGEST_TOKEN` for authenticated ingest/delete requests; an instance with ingest enabled (`GEO_INGEST_ENABLED`, default `true`) does not start without the token, and `GEO_INGEST_ENABLED=false` serves tiles only. Ingest bodies are spooled to `GEO_INGEST_SPOOL_DIR` (default `<temp>/geo-api-ingest`, one directory per instance) and limited by `GEO_INGEST_MAX_BODY_BYTES` (default 2 GiB). An instance runs at most `GEO_INGEST_MAX_LOADS` loads (default 2) and queues `GEO_INGEST_MAX_QUEUED` more (default 8); a load times out after `GEO_INGEST_LOAD_TIMEOUT_SECONDS` (default 3600). Several instances may share one database, also during rolling restarts: each renews its running loads, and only loads nobody renewed for `GEO_INGEST_STALE_SECONDS` (default 120) are failed and cleaned. Layer tiles cluster points on a grid (`clusterradius`, `clustermaxzoom`), are cached for `GEO_TILE_CACHE_SECONDS` (default 60) up to `GEO_TILE_CACHE_MAX_BYTES`, and at most `GEO_TILE_RENDER_CONCURRENCY` (default 8) render in the database at once. The embedded layer migrations run at startup; the database must be reachable.
 
 Build the service from the repository root:
 
@@ -330,4 +329,4 @@ docker run --rm --network host \
   -v "$PWD":/src -w /src mcr.microsoft.com/dotnet/sdk:9.0 dotnet test
 ```
 
-The integration fixture creates and drops its own database, seeds deterministic legacy OpenDataHub features and posts GeoJSONSeq bodies, including generated multi-MB streams, to the in-process test server. Tests never call real endpoints. `--network host` above assumes Linux.
+The integration fixture creates and drops its own database, seeds deterministic legacy Open Data Hub features and posts GeoJSONSeq bodies, including generated multi-MB streams, to the in-process test server. Tests never call real endpoints. `--network host` above assumes Linux.

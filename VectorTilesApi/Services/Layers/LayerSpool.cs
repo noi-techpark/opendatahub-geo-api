@@ -2,41 +2,46 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-namespace OpenDataHubVectorTileApi.Services;
+namespace OpenDataHubVectorTileApi.Services.Layers;
 
 public sealed class BodyTooLargeException(long limit) : Exception($"Request body exceeds {limit} bytes.")
 {
     public long Limit { get; } = limit;
 }
 
-/// <summary>Owns the directory where ingest request bodies are written to disk before the background load.</summary>
-public class LayerSpool
+/// <summary>
+/// Owns the directory where ingest request bodies are written to disk before the background load. The directory
+/// belongs to one instance, which holds a lock file in it while it runs and empties it when it starts.
+/// </summary>
+public class LayerSpool(LayerOptions options, ILogger<LayerSpool> logger) : IDisposable
 {
-    public const long DefaultMaxBodyBytes = 2L * 1024 * 1024 * 1024;
     private const int BufferSize = 81920;
+    public const string LockFile = ".instance.lock";
 
-    public string SpoolDirectory { get; }
-    public long MaxBodyBytes { get; }
+    private FileStream? _claim;
 
-    private readonly ILogger<LayerSpool> _logger;
+    public string SpoolDirectory { get; } = options.SpoolDirectory;
+    public long MaxBodyBytes { get; } = options.MaxBodyBytes;
 
-    public LayerSpool(IConfiguration configuration, ILogger<LayerSpool> logger)
-    {
-        _logger = logger;
-        SpoolDirectory = configuration["GEO_INGEST_SPOOL_DIR"] is { Length: > 0 } directory
-            ? directory
-            : Path.Combine(Path.GetTempPath(), "geo-api-ingest");
-        MaxBodyBytes = configuration["GEO_INGEST_MAX_BODY_BYTES"] is { Length: > 0 } limit
-            ? long.Parse(limit, System.Globalization.CultureInfo.InvariantCulture)
-            : DefaultMaxBodyBytes;
-        if (MaxBodyBytes <= 0)
-            throw new InvalidOperationException("GEO_INGEST_MAX_BODY_BYTES must be positive.");
-    }
-
-    /// <summary>Removes spool files left behind by a previous process; their loads were marked failed at startup.</summary>
-    public void Reset()
+    /// <summary>
+    /// Takes the directory for this instance and removes spool files left behind by a previous process; their loads
+    /// are failed once nobody renews them.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Another instance holds the directory.</exception>
+    public void Claim()
     {
         Directory.CreateDirectory(SpoolDirectory);
+        try
+        {
+            // FileShare.None is an exclusive lock on the file, so a second instance cannot open it while this one runs.
+            _claim ??= new FileStream(Path.Combine(SpoolDirectory, LockFile), FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                FileShare.None);
+        }
+        catch (IOException ex)
+        {
+            throw new InvalidOperationException(
+                $"GEO_INGEST_SPOOL_DIR {SpoolDirectory} is held by another instance; give every instance its own directory.", ex);
+        }
         foreach (var file in Directory.EnumerateFiles(SpoolDirectory, "*.geojsonseq"))
             Delete(file);
     }
@@ -83,7 +88,13 @@ public class LayerSpool
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _logger.LogWarning(ex, "Could not delete ingest spool file {Path}", path);
+            logger.LogWarning(ex, "Could not delete ingest spool file {Path}", path);
         }
+    }
+
+    public void Dispose()
+    {
+        _claim?.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

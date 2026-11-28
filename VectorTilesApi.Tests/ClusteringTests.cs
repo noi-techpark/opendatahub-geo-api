@@ -105,17 +105,6 @@ public class ClusteringTests
         Assert.NotNull(feature["members"]);
     }
 
-    [Fact]
-    public async Task ClusterMaxZoomAndRadiusApplyToContentTypeTiles()
-    {
-        var below = await GetFeatures(NearLon, NearLat, 16, NearIds, "&clustermaxzoom=16&clusterradius=50");
-        Assert.Equal(2, Count(Assert.Single(below)));
-
-        var above = await GetFeatures(NearLon, NearLat, 16, NearIds, "&clustermaxzoom=15");
-        Assert.Equal(2, above.Count);
-        Assert.All(above, f => Assert.False(IsCluster(f)));
-    }
-
     [Theory]
     [InlineData(19)]
     [InlineData(22)]
@@ -145,27 +134,6 @@ public class ClusteringTests
             Assert.False(IsCluster(f));
             Assert.NotNull(f["data"]);
         });
-    }
-
-    [Theory]
-    [InlineData(8)]
-    [InlineData(14)]
-    public async Task EveryPointIsCountedByExactlyOneTile_AroundTheTilesOfAContentType(int z)
-    {
-        var ids = Uri.EscapeDataString(string.Join(",", IdenticalIds.Concat(NearIds)));
-        var (x, y) = LonLatToTile(IdenticalLon, IdenticalLat, z);
-        long total = 0;
-        for (var dx = -1; dx <= 1; dx++)
-            for (var dy = -1; dy <= 1; dy++)
-            {
-                var response = await _client.GetAsync($"/api/tiles/odhactivitypoi/{z}/{x + dx}/{y + dy}.pbf?idlist={ids}&clusterradius=10");
-                if (response.StatusCode == HttpStatusCode.NoContent)
-                    continue;
-                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                total += MvtReader.ReadFeatures(await response.Content.ReadAsByteArrayAsync()).Sum(Count);
-            }
-        var inNeighbourhood = LonLatToTile(NearLon, NearLat, z) is var near && Math.Abs(near.X - x) <= 1 && Math.Abs(near.Y - y) <= 1;
-        Assert.Equal(IdenticalIds.Length + (inNeighbourhood ? NearIds.Length : 0), total);
     }
 
     [Fact]
