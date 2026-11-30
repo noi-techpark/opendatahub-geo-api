@@ -62,6 +62,15 @@ tolerations: []
 
 affinity: {}
 
+# A disk volume for the ingest bodies, which wait here for their load (GEO_INGEST_SPOOL_DIR). It
+# keeps them out of the container's writable layer, bounds them by sizeLimit and belongs to one
+# pod, as the instance lock of the spool directory requires. It needs room for
+# (GEO_INGEST_MAX_LOADS + GEO_INGEST_MAX_QUEUED) bodies of at most GEO_INGEST_MAX_BODY_BYTES.
+spool:
+  enabled: false
+  path: /var/spool/geo-api
+  sizeLimit: 10Gi
+
 # A map of non-sensitive environment variables (key: value).
 env: {}
 

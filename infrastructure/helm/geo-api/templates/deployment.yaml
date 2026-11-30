@@ -67,6 +67,17 @@ spec:
             failureThreshold: {{ .Values.health.failureThreshold }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.spool.enabled }}
+          volumeMounts:
+            - name: spool
+              mountPath: {{ .Values.spool.path }}
+          {{- end }}
+      {{- if .Values.spool.enabled }}
+      volumes:
+        - name: spool
+          emptyDir:
+            sizeLimit: {{ .Values.spool.sizeLimit }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

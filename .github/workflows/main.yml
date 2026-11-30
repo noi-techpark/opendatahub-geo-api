@@ -28,10 +28,11 @@ jobs:
     - name: Build opendatahub-geo-api Solution
       run: dotnet build opendatahub-geo-api.sln --no-restore
 
-  # Deploy Test (Kubernetes / Scaleway Kapsule)
+  # Deploy Test (Kubernetes / Scaleway Kapsule, cluster dev-scw). The branch feat/layer-ingest
+  # deploys here too, until the layer ingest is merged to main: the last push of either wins.
   deploy-test-api:
     runs-on: ubuntu-24.04
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/layer-ingest'
     needs: test
     environment: test
     concurrency: deploy-test-api
@@ -51,6 +52,7 @@ jobs:
 
       # https://github.com/shrink/actions-docker-registry-tag
       - name: Add an "unstable" docker tag
+        if: github.ref == 'refs/heads/main'
         uses: shrink/actions-docker-registry-tag@v4
         with:
           registry: ghcr.io
@@ -66,6 +68,7 @@ jobs:
           yq -i '.image.pullPolicy="IfNotPresent"' infrastructure/helm/geo-api-test.yaml
 
           yq -i '.envSecret.ASPNETCORE_PG_CONNECTION="${{ secrets.PG_CONNECTION_TEST }}"' infrastructure/helm/geo-api-test.yaml
+          yq -i '.envSecret.GEO_INGEST_TOKEN="${{ secrets.GEO_INGEST_TOKEN }}"' infrastructure/helm/geo-api-test.yaml
 
       - name: Deploy on cluster
         uses: noi-techpark/github-actions/helm-deploy-scw@v3
@@ -76,6 +79,7 @@ jobs:
           values-file: infrastructure/helm/geo-api-test.yaml
           scw-access-key: ${{ secrets.SCW_DEV_ACCESS_KEY_ID }}
           scw-secret-key: ${{ secrets.SCW_DEV_ACCESS_KEY_SECRET }}
+          atomic: "true"
 
   # Deploy Prod (Kubernetes / EKS)
   deploy-prod-api:
