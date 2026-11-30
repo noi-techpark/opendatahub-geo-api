@@ -53,18 +53,7 @@ public class LayerClusterIntegrationTests(PostgisApiFactory factory)
             yield return Point($"{prefix}{i}", west + random.NextDouble() * (east - west), south + random.NextDouble() * (north - south));
     }
 
-    private async Task LoadAsync(string key, IEnumerable<string> features)
-    {
-        var store = factory.Layers;
-        var request = Guid.NewGuid();
-        await store.BeginAsync(key, "v1", request, [], default);
-        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(string.Join("\n", features)));
-        var parsed = new List<LayerFeature>();
-        await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream))
-            parsed.Add(feature);
-        Assert.True(await store.AppendAsync(key, "v1", request, parsed, default));
-        Assert.True(await store.PublishAsync(key, request, default));
-    }
+    private Task LoadAsync(string key, IEnumerable<string> features) => LayerFixtures.LoadAsync(factory, key, features);
 
     private async Task<List<Dictionary<string, object?>>> TileAsync(string path)
     {

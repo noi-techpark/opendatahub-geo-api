@@ -181,6 +181,8 @@ Tracks are progressively simplified at lower zoom levels to improve performance:
 | 14–15 | 0.00005° (~5m) |
 | ≥ 16 | 0.00001° (~1m) |
 
+This table is the legacy tile endpoint's. The tiles of generic layers (`/api/tiles/layer/{key}/…`) scale the tolerance with the zoom instead, see [Generic layers](DOCUMENTATION.md#generic-layers).
+
 ---
 
 #### Behaviour Matrix

@@ -22,6 +22,7 @@ public sealed class LayerTileRenderer(NpgsqlDataSource dataSource, RenderGate ga
         var (xmin, ymin, xmax, ymax) = WebMercator.TileBounds(request.X, request.Y, request.Z);
         command.Parameters.AddWithValue("keys", request.Keys.ToArray());
         command.Parameters.AddWithValue("zoom", request.Z);
+        command.Parameters.AddWithValue("tolerance", TileSimplification.Tolerance(request.Z, request.Y));
         command.Parameters.AddWithValue("xmin", xmin);
         command.Parameters.AddWithValue("ymin", ymin);
         command.Parameters.AddWithValue("xmax", xmax);

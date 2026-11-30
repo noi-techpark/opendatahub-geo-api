@@ -6,7 +6,8 @@ namespace VectorTilesApi.Tests;
 
 /// <summary>
 /// Minimal Mapbox Vector Tile (protobuf) reader, decodes the feature properties and the start of the geometry
-/// as <c>$x</c> / <c>$y</c> in tile units (the position of a point feature).
+/// as <c>$x</c> / <c>$y</c> in tile units (the position of a point feature) and the number of integers of the
+/// geometry as <c>$geometryLength</c>, which grows with the vertices.
 /// See https://github.com/mapbox/vector-tile-spec/blob/master/2.1/vector_tile.proto
 /// </summary>
 public static class MvtReader
@@ -58,7 +59,7 @@ public static class MvtReader
     {
         var keys = new List<string>();
         var values = new List<object?>();
-        var rawFeatures = new List<(List<uint> Tags, (long X, long Y)? Start)>();
+        var rawFeatures = new List<(List<uint> Tags, (long X, long Y)? Start, int GeometryLength)>();
         var reader = new ProtoReader(layer);
 
         while (reader.Next(out var field, out var wireType))
@@ -78,6 +79,7 @@ public static class MvtReader
             var tags = feature.Tags;
             for (int i = 0; i + 1 < tags.Count; i += 2)
                 properties[keys[(int)tags[i]]] = values[(int)tags[i + 1]];
+            properties["$geometryLength"] = feature.GeometryLength;
             if (feature.Start is var (x, y))
             {
                 properties["$x"] = x;
@@ -87,10 +89,11 @@ public static class MvtReader
         }).ToList();
     }
 
-    private static (List<uint> Tags, (long X, long Y)? Start) ReadFeature(byte[] feature)
+    private static (List<uint> Tags, (long X, long Y)? Start, int GeometryLength) ReadFeature(byte[] feature)
     {
         var tags = new List<uint>();
         (long, long)? start = null;
+        var geometryLength = 0;
         var reader = new ProtoReader(feature);
 
         while (reader.Next(out var field, out var wireType))
@@ -104,7 +107,14 @@ public static class MvtReader
             }
             else if (field == 4)
             {
-                var packed = new ProtoReader(reader.ReadBytes());
+                var bytes = reader.ReadBytes();
+                var counter = new ProtoReader(bytes);
+                while (!counter.End)
+                {
+                    counter.ReadVarint();
+                    geometryLength++;
+                }
+                var packed = new ProtoReader(bytes);
                 // First command is MoveTo (id 1) followed by the zigzag encoded x and y.
                 if (!packed.End && (packed.ReadVarint() & 7) == 1)
                     start = (DecodeZigZag(packed.ReadVarint()), DecodeZigZag(packed.ReadVarint()));
@@ -113,7 +123,7 @@ public static class MvtReader
                 reader.Skip(wireType);
         }
 
-        return (tags, start);
+        return (tags, start, geometryLength);
     }
 
     private static object? ReadValue(byte[] value)

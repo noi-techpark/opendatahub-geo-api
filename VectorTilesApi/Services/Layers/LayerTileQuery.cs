@@ -12,7 +12,7 @@ namespace OpenDataHubVectorTileApi.Services.Layers;
 /// Each part of the statement is one function below; the content-type tiles build their own SQL.
 /// </summary>
 /// <remarks>
-/// Parameters: <c>@keys</c>, <c>@zoom</c>, <c>@xmin</c>, <c>@ymin</c>, <c>@xmax</c>, <c>@ymax</c> (the tile in
+/// Parameters: <c>@keys</c>, <c>@zoom</c>, <c>@tolerance</c> (see <see cref="TileSimplification"/>), <c>@xmin</c>, <c>@ymin</c>, <c>@xmax</c>, <c>@ymax</c> (the tile in
 /// EPSG:3857) and, per filter clause <c>i</c>, <c>@filter_name_i</c>, <c>@filter_values_i</c>, <c>@filter_scope_i</c>.
 /// </remarks>
 internal static class LayerTileQuery
@@ -120,10 +120,15 @@ internal static class LayerTileQuery
         )
         """;
 
+    // ST_Simplify is orders of magnitude faster on long lines than the topology-preserving variant, which areas need
+    // so that a ring never collapses into an invalid shape. A simplified line may come out null or empty; MvtTracks
+    // leaves those out.
     private static string Tracks(Shape shape) => $"""
         tracks AS (
             SELECT id,{Key(shape, " key,")} {Data(shape).Select},
-                ST_Simplify(layer_source.geom, CASE WHEN @zoom < 14 THEN 0.0001 WHEN @zoom < 16 THEN 0.00005 ELSE 0.00001 END) AS geom
+                CASE WHEN ST_Dimension(layer_source.geom) = 2
+                    THEN ST_SimplifyPreserveTopology(layer_source.geom, @tolerance)
+                    ELSE ST_Simplify(layer_source.geom, @tolerance) END AS geom
             FROM layer_source, bounds
             WHERE @zoom >= {shape.Content.TrackZoom.ToString(CultureInfo.InvariantCulture)}
                 AND ST_Intersects(layer_source.geom, bounds.geom)
@@ -135,6 +140,7 @@ internal static class LayerTileQuery
         mvt_tracks AS (
             SELECT t.id, t.data::text AS data,{Key(shape, " t.key,")} ST_AsMVTGeom(t.geom, bounds.geom, 4096, 256, true) AS geom
             FROM tracks t, bounds
+            WHERE NOT ST_IsEmpty(t.geom)
         )
         """;
 
