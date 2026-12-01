@@ -72,6 +72,14 @@ public class LayersController(LayerRepository layers, LayerIngestService ingest,
         return AcceptedAtAction(nameof(Get), new { key }, status);
     }
 
+    /// <summary>The key of every layer this instance's database holds, once each, in ascending order.</summary>
+    [HttpGet]
+    [RequireIngestToken]
+    [ProducesResponseType<LayerKeys>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized, "application/problem+json")]
+    public async Task<IActionResult> List(CancellationToken cancellationToken) =>
+        Ok(new LayerKeys(await layers.KeysAsync(cancellationToken)));
+
     [HttpGet("{key}")]
     public async Task<IActionResult> Get(string key, CancellationToken cancellationToken)
     {

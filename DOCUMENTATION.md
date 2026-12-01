@@ -262,6 +262,7 @@ Generic layers load geometry from a GeoJSONSeq request body into geo-api's own P
 | Method | URL | Description |
 |--------|-----|-------------|
 | `POST` | `/api/layers/{key}?version={version}` | Spool the GeoJSONSeq body and start a background ingest; returns `202 Accepted`, a status object and a `Location` header |
+| `GET` | `/api/layers` | List the keys of the layers geo-api holds, sorted ascending and once each, as `{"keys": [...]}`; `{"keys": []}` when there are none. Requires the ingest token |
 | `GET` | `/api/layers/{key}` | Read the latest ingest status; returns `404` for an unknown key |
 | `DELETE` | `/api/layers/{key}` | Cancel an ingest and remove the layer and all its features; returns `204`, including for an unknown key |
 | `GET` | `/api/tiles/layer/{key}/{z}/{x}/{y}.pbf` | Fetch a multi-layer MVT from the active version; returns `204` when empty or no version is active |
@@ -269,7 +270,7 @@ Generic layers load geometry from a GeoJSONSeq request body into geo-api's own P
 | `GET` | `/api/tiles/layer/{key}/filters` | The filterable attributes of the active version with their value counts; `404` for an unknown key |
 | `GET` | `/api/tiles/layers/filters?keys={key},{key}` | The filterable attributes of several keys merged, as the merged tile applies them |
 
-`POST` and `DELETE` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. Reads are anonymous. Missing or incorrect credentials return `401`. An instance started with `GEO_INGEST_ENABLED=false` does not serve the write routes: `POST` and `DELETE` answer `404` with a problem saying so. A deployment that splits tile instances from ingest instances therefore needs its own route for `POST` and `DELETE` on `/api/layers/` to the ingest instances; reads and tiles may go to any instance. Invalid keys, a missing or invalid `version`, an invalid `filters` declaration, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
+`POST`, `DELETE` and the layer list `GET /api/layers` require `Authorization: Bearer <GEO_INGEST_TOKEN>`. The other reads are anonymous. Missing or incorrect credentials return `401`. An instance started with `GEO_INGEST_ENABLED=false` does not serve these routes: they answer `404` with a problem saying so. A deployment that splits tile instances from ingest instances therefore needs its own route for `POST`, `DELETE` and `GET` of the list on `/api/layers` to the ingest instances; the other reads and tiles may go to any instance. Invalid keys, a missing or invalid `version`, an invalid `filters` declaration, an empty ingest body and invalid tile parameters return `400`; an ingest body with another `Content-Type` returns `415`; an ingest body over `GEO_INGEST_MAX_BODY_BYTES` returns `413`. Ingest errors are `application/problem+json` (RFC 9457).
 
 ### Ingest request
 
@@ -439,7 +440,7 @@ Use `PG_CONNECTION` for geo-api's own database, or the standard .NET `Connection
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GEO_INGEST_ENABLED` | `true` | Whether this instance serves ingests and deletes; `false` serves tiles only, needs no token and answers `404` to writes |
-| `GEO_INGEST_TOKEN` | — | Bearer token for `POST` and `DELETE` on `/api/layers/{key}`; required while ingest is enabled |
+| `GEO_INGEST_TOKEN` | — | Bearer token for `POST` and `DELETE` on `/api/layers/{key}` and `GET /api/layers`; required while ingest is enabled |
 | `GEO_INGEST_MAX_BODY_BYTES` | `2147483648` (2 GiB) | Largest accepted ingest body |
 | `GEO_INGEST_SPOOL_DIR` | `<temp>/geo-api-ingest` | Directory for spooled ingest bodies, claimed by one instance with a lock file; needs free space for (loads + queued) bodies and must be writable by the service user |
 | `GEO_INGEST_MAX_LINE_BYTES` | `67108864` (64 MiB) | Longest line, so feature, of an ingest body |

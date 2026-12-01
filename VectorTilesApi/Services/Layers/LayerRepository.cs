@@ -55,6 +55,17 @@ public sealed class LayerRepository(NpgsqlDataSource dataSource, LayerFilterStor
         return await reader.ReadAsync(cancellationToken) ? ReadStatus(reader) : null;
     }
 
+    /// <summary>The key of every layer row, whatever the state of its latest load, in ordinal order.</summary>
+    public async Task<string[]> KeysAsync(CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("SELECT key FROM layer ORDER BY key COLLATE \"C\"");
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var keys = new List<string>();
+        while (await reader.ReadAsync(cancellationToken))
+            keys.Add(reader.GetString(0));
+        return [.. keys];
+    }
+
     private static LayerStatus ReadStatus(NpgsqlDataReader reader) => new(reader.GetString(0), reader.GetString(1),
         Enum.Parse<LayerState>(reader.GetString(2)), reader.GetInt64(3),
         reader.IsDBNull(4) ? null : reader.GetFieldValue<double[]>(4),

@@ -10,6 +10,9 @@ namespace OpenDataHubVectorTileApi.Models;
 public record LayerStatus(string Key, string Version, LayerState Status, long FeatureCount,
     double[]? Bounds, string[] Layers, string? Error);
 
+/// <summary>The keys of every layer geo-api holds, in ascending order.</summary>
+public record LayerKeys(string[] Keys);
+
 /// <summary>The state of a layer's latest version; the names are the values of the <c>status</c> column.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<LayerState>))]
 public enum LayerState
