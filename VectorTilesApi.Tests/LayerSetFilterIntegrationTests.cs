@@ -18,13 +18,14 @@ namespace VectorTilesApi.Tests;
 public class LayerSetFilterIntegrationTests(PostgisApiFactory factory)
 {
     private const string HighTile = "14/8708/5795";
+    private const string LowTile = "10/544/362";
 
     private static string Key() => "set." + Guid.NewGuid().ToString("N");
 
-    private static string Poi(string id, object? tags, double lon = 11.35, string origin = "lts") =>
+    private static string Poi(string id, object? tags, double lon = 11.35, string origin = "lts", string layer = "points") =>
         JsonSerializer.Serialize(new
         {
-            type = "Feature", id, properties = new { layer = "points", title = id, origin, tags },
+            type = "Feature", id, properties = new { layer, title = id, origin, tags },
             geometry = new { type = "Point", coordinates = new[] { lon, 46.5 } }
         });
 
@@ -60,14 +61,14 @@ public class LayerSetFilterIntegrationTests(PostgisApiFactory factory)
     private async Task<HttpResponseMessage> TileAsync(string path, string filter) =>
         await factory.CreateClient().GetAsync(path + (path.Contains('?') ? "&" : "?") + "filter=" + Uri.EscapeDataString(filter));
 
-    private async Task<string[]> IdsAsync(string path, string filter)
+    private async Task<string[]> IdsAsync(string path, string filter, string layer = "points")
     {
         using var response = await TileAsync(path, filter);
         if (response.StatusCode == HttpStatusCode.NoContent)
             return [];
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var points = MvtReader.ReadLayers(await response.Content.ReadAsByteArrayAsync())["points"];
-        return points.Select(p => (string)p["id"]!).Order(StringComparer.Ordinal).ToArray();
+        var features = MvtReader.ReadLayers(await response.Content.ReadAsByteArrayAsync())[layer];
+        return features.Select(p => (string)p["id"]!).Order(StringComparer.Ordinal).ToArray();
     }
 
     private static object Values(JsonElement filter) => filter.GetProperty("values").EnumerateArray()
@@ -152,5 +153,48 @@ public class LayerSetFilterIntegrationTests(PostgisApiFactory factory)
 
         Assert.Equal(LayerState.failed, status.Status);
         Assert.Equal("Feature a of layer points: tags, declared set, is not an array of strings.", status.Error);
+    }
+
+    [Fact]
+    public async Task ARepeatedElementFailsTheLoad()
+    {
+        var key = Key();
+        var status = await IngestAsync(key, "tags:set", Poi("a", new[] { "hiking", "summer", "hiking" }));
+
+        Assert.Equal(LayerState.failed, status.Status);
+        Assert.Equal("Feature a of layer points: tags, declared set, holds the element \"hiking\" twice.", status.Error);
+    }
+
+    [Fact]
+    public async Task ASetFilterIsAppliedBeforeClustering()
+    {
+        var key = Key();
+        await IngestAsync(key, "tags:set",
+            Poi("a", new[] { "hiking" }), Poi("b", new[] { "cycling", "hiking" }, 11.3501), Poi("c", new[] { "cycling" }, 11.3502));
+        var path = $"/api/tiles/layer/{key}/{LowTile}.pbf?jsonselector=title";
+
+        using var response = await TileAsync(path, "tags:hiking");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var cluster = Assert.Single(MvtReader.ReadLayers(await response.Content.ReadAsByteArrayAsync())["points"]);
+        Assert.Equal(2L, Convert.ToInt64(cluster["count"]));
+        var members = JsonDocument.Parse((string)cluster["members"]!).RootElement.EnumerateArray().Select(m => m.GetProperty("id").GetString());
+        Assert.Equal(new[] { "a", "b" }, members.Order());
+    }
+
+    [Fact]
+    public async Task ASetOfOneLayerLeavesAScalarOfTheSameNameInAnotherAlone()
+    {
+        var key = Key();
+        var status = await IngestAsync(key, "tags:set:points",
+            Poi("a", new[] { "hiking" }), Poi("b", new[] { "cycling" }, 11.3501),
+            Poi("s", "hiking", 11.3502, layer: "stations"), Poi("t", "other", 11.3503, layer: "stations"));
+        Assert.Equal((LayerState.ready, null), (status.Status, status.Error));
+
+        var tags = Assert.Single((await FiltersAsync($"/api/tiles/layer/{key}/filters")).EnumerateArray());
+        Assert.Equal(new[] { ("cycling", 1L), ("hiking", 1L) }, Values(tags));
+
+        var path = $"/api/tiles/layer/{key}/{HighTile}.pbf?enableclustering=false";
+        Assert.Equal(new[] { "a" }, await IdsAsync(path, "tags:hiking"));
+        Assert.Equal(new[] { "s", "t" }, await IdsAsync(path, "tags:hiking", "stations"));
     }
 }

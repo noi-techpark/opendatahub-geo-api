@@ -88,6 +88,7 @@ public class LayerOptionsTests
     [InlineData("GEO_TILE_RENDER_CONCURRENCY", "0", "GEO_TILE_RENDER_CONCURRENCY")]
     [InlineData("GEO_INGEST_SET_MAX_ELEMENTS", "0", "GEO_INGEST_SET_MAX_ELEMENTS")]
     [InlineData("GEO_INGEST_SET_MAX_ELEMENT_LENGTH", "0", "GEO_INGEST_SET_MAX_ELEMENT_LENGTH")]
+    [InlineData("GEO_INGEST_SET_MAX_ELEMENT_LENGTH", "257", "GEO_INGEST_SET_MAX_ELEMENT_LENGTH")]
     public void InvalidValuesAreReportedByName(string name, string value, string reported)
     {
         var settings = Valid();

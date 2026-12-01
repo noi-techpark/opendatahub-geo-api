@@ -142,6 +142,8 @@ public class LayerFilterTests
     [InlineData("""["hiking",3]""", "is not an array of strings")]
     [InlineData("""["a","b","c"]""", "has 3 elements, at most 2")]
     [InlineData("""["abcdefgh"]""", "has an element longer than 7 characters")]
+    [InlineData("""["a","b","a"]""", "has 3 elements, at most 2")]
+    [InlineData("""["a","a"]""", "holds the element \"a\" twice")]
     public void ASetPropertyIsAnArrayOfStringsWithinTheLimits(string value, string? problem)
     {
         using var property = JsonDocument.Parse(value);

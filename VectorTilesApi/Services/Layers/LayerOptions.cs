@@ -64,8 +64,8 @@ public sealed class LayerOptions
     public int MaxSetElements { get; set; } = LayerFilterLimits.Default.MaxSetElements;
 
     /// <summary>
-    /// <c>GEO_INGEST_SET_MAX_ELEMENT_LENGTH</c> (default 256): longest element, in characters, of a property declared
-    /// <c>set</c>; a longer one fails the load.
+    /// <c>GEO_INGEST_SET_MAX_ELEMENT_LENGTH</c> (default and maximum 256, the longest value a filter lists): longest
+    /// element, in UTF-16 code units, of a property declared <c>set</c>; a longer one fails the load.
     /// </summary>
     public int MaxSetElementLength { get; set; } = LayerFilterLimits.Default.MaxSetElementLength;
 
@@ -157,8 +157,9 @@ public sealed class LayerOptionsValidator : IValidateOptions<LayerOptions>
             errors.Add("GEO_INGEST_STALE_SECONDS must be at least 4.");
         if (options.MaxSetElements < 1)
             errors.Add("GEO_INGEST_SET_MAX_ELEMENTS must be at least 1.");
-        if (options.MaxSetElementLength < 1)
-            errors.Add("GEO_INGEST_SET_MAX_ELEMENT_LENGTH must be at least 1.");
+        if (options.MaxSetElementLength < 1 || options.MaxSetElementLength > LayerFilterDeclarations.MaxValueLength)
+            errors.Add($"GEO_INGEST_SET_MAX_ELEMENT_LENGTH must be between 1 and {LayerFilterDeclarations.MaxValueLength}, " +
+                "the longest value a filter lists.");
         if (options.TileCacheTtl < TimeSpan.Zero)
             errors.Add("GEO_TILE_CACHE_SECONDS must not be negative.");
         if (options.TileCacheMaxBytes <= 0)

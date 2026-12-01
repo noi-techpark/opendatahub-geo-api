@@ -70,12 +70,17 @@ public sealed class LayerFilterType
             return "is not an array of strings";
         if (value.GetArrayLength() > limits.MaxSetElements)
             return $"has {value.GetArrayLength()} elements, at most {limits.MaxSetElements}";
+        // Each element counts once per feature, so a repeated one would be counted twice.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var element in value.EnumerateArray())
         {
             if (element.ValueKind != JsonValueKind.String)
                 return "is not an array of strings";
-            if (element.GetString()!.Length > limits.MaxSetElementLength)
+            var text = element.GetString()!;
+            if (text.Length > limits.MaxSetElementLength)
                 return $"has an element longer than {limits.MaxSetElementLength} characters";
+            if (!seen.Add(text))
+                return $"holds the element \"{text}\" twice";
         }
         return null;
     }
@@ -102,6 +107,10 @@ public sealed class LayerFilterType
     /// A SQL boolean that is true when the property <paramref name="name"/> of <paramref name="props"/> (jsonb) holds
     /// one of <paramref name="values"/> (text[]): equals one, or for a set has one as an element.
     /// </summary>
+    /// <remarks>
+    /// <c>?|</c> also matches a JSON string equal to a value, so a set relies on <see cref="Check"/> having refused
+    /// every feature whose property is not an array of strings.
+    /// </remarks>
     public string SqlMatches(string props, string name, string values) =>
         IsSet ? $"(({props} -> {name}) ?| {values})" : $"(({props} ->> {name}) = ANY({values}))";
 
