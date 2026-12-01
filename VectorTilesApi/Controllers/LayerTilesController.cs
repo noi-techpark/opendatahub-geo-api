@@ -17,7 +17,7 @@ public class LayerTilesController(LayerTiles tiles, LayerFilterStore filters, IL
 {
     public const string MvtMediaType = "application/vnd.mapbox-vector-tile";
 
-    private const string FilterDescription = "filter keeps the features whose attribute equals one of the listed values, " +
+    private const string FilterDescription = "filter keeps the features whose attribute equals one of the listed values (for a set: holds one), " +
         "before clustering: `name:value|value;name:value`, values of one name ORed, names ANDed, `\\` escaping `\\`, `|`, `;` " +
         "and `:` inside a value. Only attributes the layer declared at ingest may be named (400 otherwise); features of MVT " +
         "layers that do not declare an attribute are not filtered by it.";
@@ -44,7 +44,8 @@ public class LayerTilesController(LayerTiles tiles, LayerFilterStore filters, IL
     [HttpGet("{key}/filters")]
     [EndpointSummary("Get the filterable attributes of a layer")]
     [EndpointDescription("The attributes the active version declared at ingest, each with its values and the number of " +
-        "features carrying each, most frequent first, at most 200; `other` counts the features of the further values. " +
+        "features carrying each, most frequent first, at most 200; `other` counts the features of the further values. A set " +
+        "is counted per element, so its counts add up to more than its features. " +
         "A layer loaded without a declaration, or not yet ready, has none.")]
     [ProducesResponseType<LayerFilters>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]
@@ -60,7 +61,8 @@ public class LayerTilesController(LayerTiles tiles, LayerFilterStore filters, IL
     [HttpGet("/api/tiles/layers/filters")]
     [EndpointSummary("Get the filterable attributes of several layers merged")]
     [EndpointDescription("The filters of every given key as one list, as the merged tile applies them: counts of the same " +
-        "attribute and value add up; an attribute is bool only when every key declaring it says so. Once any key has `other` " +
+        "attribute and value add up; an attribute is bool only when every key declaring it says so, and one declared set by some " +
+        "keys and otherwise by others is left out. Once any key has `other` " +
         "above 0 the merged counts are lower bounds. Unknown keys are skipped.")]
     [ProducesResponseType<LayerFilters>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest, "application/problem+json")]

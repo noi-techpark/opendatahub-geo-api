@@ -41,9 +41,15 @@ public sealed class LayerTiles(LayerRepository layers, TileCache cache, LayerTil
             if (declarations.Count == 0)
                 return (null, $"filter names {clause.Name}, which no requested layer declares as filterable.");
             var type = LayerFilterType.Merge(declarations.Select(d => d.Declaration.FilterType));
+            if (type == null)
+            {
+                var types = declarations.Select(d => d.Declaration.Type).Distinct().Order(StringComparer.Ordinal);
+                return (null, $"{clause.Name} is declared as {string.Join(" and ", types)} by the requested layers; " +
+                    "a set does not merge with another type, so request those layers apart.");
+            }
             if (!clause.Values.All(type.Accepts))
                 return (null, $"{clause.Name} is {type}: its values are {type.ValuesDescription}.");
-            bindings.Add(new FilterBinding(clause.Name, clause.Values,
+            bindings.Add(new FilterBinding(clause.Name, type, clause.Values,
                 declarations.SelectMany(d => (d.Declaration.Layers ?? []).Select(layer => $"{d.Key}/{layer}")).ToArray()));
         }
         return (bindings, null);

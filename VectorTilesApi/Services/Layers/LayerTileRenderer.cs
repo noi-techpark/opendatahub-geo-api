@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 using Npgsql;
+using OpenDataHubVectorTileApi.Models;
 
 namespace OpenDataHubVectorTileApi.Services.Layers;
 
 /// <summary>A filter clause bound to the key/layer pairs that declare its attribute.</summary>
-public sealed record FilterBinding(string Name, string[] Values, string[] Scope);
+public sealed record FilterBinding(string Name, LayerFilterType Type, string[] Values, string[] Scope);
 
 /// <summary>Renders a layer tile in the database, within a slot of the <see cref="RenderGate"/>.</summary>
 public sealed class LayerTileRenderer(NpgsqlDataSource dataSource, RenderGate gate)
@@ -17,7 +18,7 @@ public sealed class LayerTileRenderer(NpgsqlDataSource dataSource, RenderGate ga
     {
         using var slot = await gate.EnterAsync(cancellationToken);
         var sql = LayerTileQuery.Build(new LayerTileQuery.Shape(request.Content, request.TagsKeys, request.JsonSelector,
-            request.ClusterOptions, filter.Count));
+            request.ClusterOptions, filter.Select(f => f.Type).ToList()));
         await using var command = dataSource.CreateCommand(sql);
         var (xmin, ymin, xmax, ymax) = WebMercator.TileBounds(request.X, request.Y, request.Z);
         command.Parameters.AddWithValue("keys", request.Keys.ToArray());

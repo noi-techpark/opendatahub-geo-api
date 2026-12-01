@@ -22,8 +22,8 @@ public sealed class LayerIngestService(LayerRepository repository, LayerSpool sp
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(30);
 
     // Cancellation has no timer, so it is never disposed: a superseding request may cancel it after the load ended.
-    private sealed record Load(string Key, string Version, string SpoolPath, Guid Id, CancellationTokenSource Cancellation,
-        Admission Admission);
+    private sealed record Load(string Key, string Version, string SpoolPath, IReadOnlyList<LayerFilterDeclaration> Filters,
+        Guid Id, CancellationTokenSource Cancellation, Admission Admission);
 
     private readonly SemaphoreSlim _admissions = new(options.MaxLoads + options.MaxQueued);
     private readonly SemaphoreSlim _running = new(options.MaxLoads);
@@ -92,7 +92,7 @@ public sealed class LayerIngestService(LayerRepository repository, LayerSpool sp
         }
         try
         {
-            var load = new Load(key, version, spoolPath, Guid.NewGuid(), new CancellationTokenSource(), admission);
+            var load = new Load(key, version, spoolPath, filters, Guid.NewGuid(), new CancellationTokenSource(), admission);
             try
             {
                 lock (_active)
@@ -304,6 +304,8 @@ public sealed class LayerIngestService(LayerRepository repository, LayerSpool sp
             var batchSize = 0;
             await foreach (var feature in GeoJsonSequenceParser.ReadAsync(stream, options.MaxLineBytes, token))
             {
+                if (LayerFilterDeclarations.Check(load.Filters, feature.Layer, feature.Props, options.FilterLimits) is { } problem)
+                    throw new InvalidDataException($"Feature {feature.Fid} of layer {feature.Layer}: {problem}.");
                 batch.Add(feature);
                 batchSize += feature.Geometry.GetRawText().Length + feature.Props.GetRawText().Length;
                 if (batch.Count < BatchFeatures && batchSize < BatchBytes)

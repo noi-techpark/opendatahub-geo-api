@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+using System.Text.Json;
 using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services;
 using Xunit;
@@ -119,7 +120,7 @@ public class LayerFilterTests
     [Fact]
     public void FilterTypesDeclareTheirValuesAndMerge()
     {
-        Assert.Equal(["bool", "enum"], LayerFilterType.All.Select(t => t.Name));
+        Assert.Equal(["bool", "enum", "set"], LayerFilterType.All.Select(t => t.Name));
         Assert.Same(LayerFilterType.Bool, LayerFilterType.Find("bool"));
         Assert.Null(LayerFilterType.Find("range"));
         Assert.True(LayerFilterType.Bool.Accepts("true"));
@@ -127,6 +128,46 @@ public class LayerFilterTests
         Assert.True(LayerFilterType.Enum.Accepts("yes"));
         Assert.Equal(LayerFilterType.Bool, LayerFilterType.Merge([LayerFilterType.Bool, LayerFilterType.Bool]));
         Assert.Equal(LayerFilterType.Enum, LayerFilterType.Merge([LayerFilterType.Bool, LayerFilterType.Enum]));
+        Assert.True(LayerFilterType.Set.Accepts("hiking"));
+        Assert.Equal(LayerFilterType.Set, LayerFilterType.Merge([LayerFilterType.Set, LayerFilterType.Set]));
+        Assert.Null(LayerFilterType.Merge([LayerFilterType.Set, LayerFilterType.Enum]));
+        Assert.Null(LayerFilterType.Merge([LayerFilterType.Bool, LayerFilterType.Set, LayerFilterType.Enum]));
+    }
+
+    [Theory]
+    [InlineData("""["hiking","cycling"]""", null)]
+    [InlineData("[]", null)]
+    [InlineData("null", null)]
+    [InlineData("\"hiking\"", "is not an array of strings")]
+    [InlineData("""["hiking",3]""", "is not an array of strings")]
+    [InlineData("""["a","b","c"]""", "has 3 elements, at most 2")]
+    [InlineData("""["abcdefgh"]""", "has an element longer than 7 characters")]
+    public void ASetPropertyIsAnArrayOfStringsWithinTheLimits(string value, string? problem)
+    {
+        using var property = JsonDocument.Parse(value);
+        Assert.Equal(problem, LayerFilterType.Set.Check(property.RootElement, new LayerFilterLimits(2, 7)));
+    }
+
+    [Fact]
+    public void ScalarTypesTakeAnyPropertyAsBefore()
+    {
+        using var property = JsonDocument.Parse("""["a","b","c"]""");
+        Assert.Null(LayerFilterType.Enum.Check(property.RootElement, new LayerFilterLimits(1, 1)));
+        Assert.Null(LayerFilterType.Bool.Check(property.RootElement, new LayerFilterLimits(1, 1)));
+    }
+
+    [Fact]
+    public void AFeatureIsCheckedAgainstTheDeclarationsOfItsLayer()
+    {
+        var (declared, _) = LayerFilterDeclarations.Parse("tags:set:points,origin:enum");
+        using var props = JsonDocument.Parse("""{"tags":"hiking","origin":["a"]}""");
+        var limits = LayerFilterLimits.Default;
+
+        Assert.Equal("tags, declared set, is not an array of strings",
+            LayerFilterDeclarations.Check(declared!, "points", props.RootElement, limits));
+        Assert.Null(LayerFilterDeclarations.Check(declared!, "tracks", props.RootElement, limits));
+        using var missing = JsonDocument.Parse("""{"origin":"a"}""");
+        Assert.Null(LayerFilterDeclarations.Check(declared!, "points", missing.RootElement, limits));
     }
 
     [Fact]
@@ -145,7 +186,11 @@ public class LayerFilterTests
             new LayerFilterSummary("active", "bool", [new("true", 3), new("false", 1)], 0),
             new LayerFilterSummary("active", "enum", [new("true", 2), new("maybe", 5)], 1),
             new LayerFilterSummary("lit", "bool", [new("true", 1)], 0),
-            new LayerFilterSummary("lit", "bool", [new("false", 2)], 0)
+            new LayerFilterSummary("lit", "bool", [new("false", 2)], 0),
+            new LayerFilterSummary("mixed", "set", [new("a", 2)], 0),
+            new LayerFilterSummary("mixed", "enum", [new("a", 1)], 0),
+            new LayerFilterSummary("tags", "set", [new("hiking", 2), new("cycling", 1)], 0),
+            new LayerFilterSummary("tags", "set", [new("hiking", 1)], 3)
         ]);
 
         var active = merged.Filters[0];
@@ -153,5 +198,8 @@ public class LayerFilterTests
         Assert.Equal([new LayerFilterValue("maybe", 5), new("true", 5), new("false", 1)], active.Values);
         Assert.Equal(("lit", "bool"), (merged.Filters[1].Name, merged.Filters[1].Type));
         Assert.Equal([new LayerFilterValue("false", 2), new("true", 1)], merged.Filters[1].Values);
+        Assert.Equal(new[] { "active", "lit", "tags" }, merged.Filters.Select(f => f.Name));
+        Assert.Equal(("set", 3L), (merged.Filters[2].Type, merged.Filters[2].Other));
+        Assert.Equal([new LayerFilterValue("hiking", 3), new("cycling", 1)], merged.Filters[2].Values);
     }
 }

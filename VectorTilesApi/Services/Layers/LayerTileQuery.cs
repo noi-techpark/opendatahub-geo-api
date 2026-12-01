@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 using System.Globalization;
+using OpenDataHubVectorTileApi.Models;
 
 namespace OpenDataHubVectorTileApi.Services.Layers;
 
@@ -34,7 +35,8 @@ internal static class LayerTileQuery
         """;
 
     /// <summary>What shapes the statement; the parameters above carry everything else.</summary>
-    public sealed record Shape(TileContent Content, bool TagsKeys, string? JsonSelector, ClusterOptions ClusterOptions, int FilterClauses);
+    public sealed record Shape(TileContent Content, bool TagsKeys, string? JsonSelector, ClusterOptions ClusterOptions,
+        IReadOnlyList<LayerFilterType> FilterTypes);
 
     public static string Build(Shape shape)
     {
@@ -68,13 +70,13 @@ internal static class LayerTileQuery
             JOIN layer_feature f ON f.key = l.key AND f.generation = l.active_id
             WHERE l.key = ANY(@keys) AND f.layer = names.name
                 AND f.geom && {SearchGeom}
-                AND (ST_GeometryType(f.geom) = 'ST_MultiPoint' OR ST_Intersects(f.geom, {SearchGeom})){FilterPredicates(shape.FilterClauses)}
+                AND (ST_GeometryType(f.geom) = 'ST_MultiPoint' OR ST_Intersects(f.geom, {SearchGeom})){FilterPredicates(shape.FilterTypes)}
         )
         """;
 
-    private static string FilterPredicates(int clauses) => string.Concat(Enumerable.Range(0, clauses).Select(i => $"""
+    private static string FilterPredicates(IReadOnlyList<LayerFilterType> types) => string.Concat(types.Select((type, i) => $"""
 
-                AND ((f.key || '/' || f.layer) <> ALL(@filter_scope_{i}) OR (f.props ->> @filter_name_{i}) = ANY(@filter_values_{i}))
+                AND ((f.key || '/' || f.layer) <> ALL(@filter_scope_{i}) OR {type.SqlMatches("f.props", $"@filter_name_{i}", $"@filter_values_{i}")})
         """));
 
     private static string Bounds() => $"""

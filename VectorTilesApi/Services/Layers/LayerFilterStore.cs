@@ -11,17 +11,18 @@ namespace OpenDataHubVectorTileApi.Services.Layers;
 /// <summary>The filter declaration of each active version and the counts of its values.</summary>
 public sealed class LayerFilterStore(NpgsqlDataSource dataSource)
 {
-    // Counts each declared attribute over the features of the layers that carry it. Values are ranked in the database
-    // so that only the listed ones and one sum per attribute leave it, however many distinct values a layer has.
+    // Counts each declared attribute over the features of the layers that carry it, a set once per element. Values are
+    // ranked in the database so that only the listed ones and one sum per attribute leave it, however many distinct
+    // values a layer has.
     private static readonly string CountSql = $"""
         WITH counted AS (
-            SELECT d.name, f.props ->> d.name AS value, count(*) AS n,
-                length(f.props ->> d.name) <= @max_length
-                    AND {LayerFilterType.SqlAccepts("d.type", "f.props ->> d.name")} AS listable
+            SELECT d.name, v.value, count(*) AS n,
+                length(v.value) <= @max_length AND {LayerFilterType.SqlAccepts("d.type", "v.value")} AS listable
             FROM jsonb_to_recordset(@declared) AS d(name text, type text, layers text[])
             JOIN layer_feature f ON f.key = @key AND f.generation = @request AND f.layer = ANY(d.layers)
-            WHERE f.props ->> d.name IS NOT NULL
-            GROUP BY d.name, d.type, value
+            CROSS JOIN LATERAL {LayerFilterType.SqlValues("d.type", "f.props -> d.name")} AS v(value)
+            WHERE v.value IS NOT NULL
+            GROUP BY d.name, d.type, v.value
         ), ranked AS (
             SELECT name, value, n, listable AND row_number() OVER (
                 PARTITION BY name, listable ORDER BY n DESC, value COLLATE "C") <= @max_values AS listed

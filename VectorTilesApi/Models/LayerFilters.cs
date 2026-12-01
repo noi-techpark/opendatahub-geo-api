@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
@@ -101,22 +102,44 @@ public static class LayerFilterDeclarations
 
     /// <summary>
     /// The filters of several keys as one: counts of the same attribute and value add up, and the type is the
-    /// merge of the declared types.
+    /// merge of the declared types. An attribute whose types do not merge is left out, as the merged tile refuses it.
     /// </summary>
     public static LayerFilters Merge(IEnumerable<LayerFilterSummary> summaries) => new(summaries
         .GroupBy(s => s.Name, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal)
-        .Select(g =>
+        .Select(g => (Group: g, Type: LayerFilterType.Merge(g.Select(s => LayerFilterType.Of(s.Type)))))
+        .Where(m => m.Type != null)
+        .Select(m =>
         {
-            var merged = Summarize(g.Key, LayerFilterType.Merge(g.Select(s => LayerFilterType.Of(s.Type))), g.SelectMany(s => s.Values));
-            return merged with { Other = merged.Other + g.Sum(s => s.Other) };
+            var merged = Summarize(m.Group.Key, m.Type!, m.Group.SelectMany(s => s.Values));
+            return merged with { Other = merged.Other + m.Group.Sum(s => s.Other) };
         }).ToList());
+
+    /// <summary>
+    /// Why the properties <paramref name="props"/> of a feature of <paramref name="layer"/> break a declaration of that
+    /// layer, or null: a property declared as a type that constrains its shape (a set) must have that shape.
+    /// </summary>
+    public static string? Check(IReadOnlyList<LayerFilterDeclaration> declarations, string layer, JsonElement props,
+        LayerFilterLimits limits)
+    {
+        foreach (var declaration in declarations)
+        {
+            if (declaration.Layers != null && !declaration.Layers.Contains(layer, StringComparer.Ordinal))
+                continue;
+            if (!props.TryGetProperty(declaration.Name, out var value))
+                continue;
+            if (declaration.FilterType.Check(value, limits) is { } problem)
+                return $"{declaration.Name}, declared {declaration.Type}, {problem}";
+        }
+        return null;
+    }
 }
 
 public sealed record TileFilterClause(string Name, string[] Values);
 
 /// <summary>
 /// The <c>filter</c> parameter of a tile: <c>name:value|value;name:value</c>. A feature passes a clause when its
-/// attribute equals one of the values; it must pass every clause. <c>\</c> escapes <c>\ | ; :</c> inside a value.
+/// attribute equals one of the values, or for a set holds one of them; it must pass every clause. <c>\</c> escapes
+/// <c>\ | ; :</c> inside a value.
 /// </summary>
 public sealed partial class TileFilter
 {

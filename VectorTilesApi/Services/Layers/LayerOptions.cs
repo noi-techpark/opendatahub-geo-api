@@ -5,6 +5,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using OpenDataHubVectorTileApi.Models;
 
 namespace OpenDataHubVectorTileApi.Services.Layers;
 
@@ -56,6 +57,18 @@ public sealed class LayerOptions
     /// </summary>
     public TimeSpan StaleAfter { get; set; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// <c>GEO_INGEST_SET_MAX_ELEMENTS</c> (default 64): most elements a feature's property declared <c>set</c> may
+    /// hold; a feature with more fails the load.
+    /// </summary>
+    public int MaxSetElements { get; set; } = LayerFilterLimits.Default.MaxSetElements;
+
+    /// <summary>
+    /// <c>GEO_INGEST_SET_MAX_ELEMENT_LENGTH</c> (default 256): longest element, in characters, of a property declared
+    /// <c>set</c>; a longer one fails the load.
+    /// </summary>
+    public int MaxSetElementLength { get; set; } = LayerFilterLimits.Default.MaxSetElementLength;
+
     /// <summary><c>GEO_TILE_CACHE_SECONDS</c> (default 60; 0 switches the cache off).</summary>
     public TimeSpan TileCacheTtl { get; set; } = TimeSpan.FromSeconds(60);
 
@@ -75,6 +88,8 @@ public sealed class LayerOptions
 
     public TimeSpan HeartbeatInterval => StaleAfter / 4;
 
+    public LayerFilterLimits FilterLimits => new(MaxSetElements, MaxSetElementLength);
+
     /// <summary>Reads every variable; an unparsable value leaves its property invalid for the validator to report.</summary>
     public static void Bind(LayerOptions options, IConfiguration configuration)
     {
@@ -91,6 +106,8 @@ public sealed class LayerOptions
         options.MaxQueued = Read(configuration, "GEO_INGEST_MAX_QUEUED", options.MaxQueued, ParseInt);
         options.LoadTimeout = Read(configuration, "GEO_INGEST_LOAD_TIMEOUT_SECONDS", options.LoadTimeout, ParseSeconds);
         options.StaleAfter = Read(configuration, "GEO_INGEST_STALE_SECONDS", options.StaleAfter, ParseSeconds);
+        options.MaxSetElements = Read(configuration, "GEO_INGEST_SET_MAX_ELEMENTS", options.MaxSetElements, ParseInt);
+        options.MaxSetElementLength = Read(configuration, "GEO_INGEST_SET_MAX_ELEMENT_LENGTH", options.MaxSetElementLength, ParseInt);
         options.TileCacheTtl = Read(configuration, "GEO_TILE_CACHE_SECONDS", options.TileCacheTtl, ParseSeconds);
         options.TileCacheMaxBytes = Read(configuration, "GEO_TILE_CACHE_MAX_BYTES", options.TileCacheMaxBytes, ParseLong);
         options.RenderConcurrency = Read(configuration, "GEO_TILE_RENDER_CONCURRENCY", options.RenderConcurrency, ParseInt);
@@ -138,6 +155,10 @@ public sealed class LayerOptionsValidator : IValidateOptions<LayerOptions>
             errors.Add("GEO_INGEST_LOAD_TIMEOUT_SECONDS must be positive.");
         if (options.StaleAfter < TimeSpan.FromSeconds(4))
             errors.Add("GEO_INGEST_STALE_SECONDS must be at least 4.");
+        if (options.MaxSetElements < 1)
+            errors.Add("GEO_INGEST_SET_MAX_ELEMENTS must be at least 1.");
+        if (options.MaxSetElementLength < 1)
+            errors.Add("GEO_INGEST_SET_MAX_ELEMENT_LENGTH must be at least 1.");
         if (options.TileCacheTtl < TimeSpan.Zero)
             errors.Add("GEO_TILE_CACHE_SECONDS must not be negative.");
         if (options.TileCacheMaxBytes <= 0)

@@ -4,6 +4,7 @@
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
+using OpenDataHubVectorTileApi.Models;
 using OpenDataHubVectorTileApi.Services.Layers;
 using Xunit;
 
@@ -38,6 +39,7 @@ public class LayerOptionsTests
         Assert.Equal(8, options.MaxQueued);
         Assert.Equal(TimeSpan.FromSeconds(30), options.HeartbeatInterval);
         Assert.Equal(TimeSpan.FromSeconds(60), options.TileCacheTtl);
+        Assert.Equal(new LayerFilterLimits(64, 256), options.FilterLimits);
     }
 
     [Fact]
@@ -53,6 +55,8 @@ public class LayerOptionsTests
         settings["GEO_TILE_CACHE_SECONDS"] = "0";
         settings["GEO_TILE_CACHE_MAX_BYTES"] = "4096";
         settings["GEO_TILE_RENDER_CONCURRENCY"] = "4";
+        settings["GEO_INGEST_SET_MAX_ELEMENTS"] = "8";
+        settings["GEO_INGEST_SET_MAX_ELEMENT_LENGTH"] = "32";
 
         var options = Read(settings);
 
@@ -60,6 +64,7 @@ public class LayerOptionsTests
         Assert.Equal((TimeSpan.FromMinutes(10), 3, 0, TimeSpan.FromSeconds(10), 1024L, "/spool"),
             (options.LoadTimeout, options.MaxLoads, options.MaxQueued, options.HeartbeatInterval, options.MaxBodyBytes, options.SpoolDirectory));
         Assert.Equal((TimeSpan.Zero, 4096L, 4), (options.TileCacheTtl, options.TileCacheMaxBytes, options.RenderConcurrency));
+        Assert.Equal(new LayerFilterLimits(8, 32), options.FilterLimits);
     }
 
     [Fact]
@@ -81,6 +86,8 @@ public class LayerOptionsTests
     [InlineData("GEO_TILE_CACHE_SECONDS", "-1", "GEO_TILE_CACHE_SECONDS")]
     [InlineData("GEO_TILE_CACHE_MAX_BYTES", "0", "GEO_TILE_CACHE_MAX_BYTES")]
     [InlineData("GEO_TILE_RENDER_CONCURRENCY", "0", "GEO_TILE_RENDER_CONCURRENCY")]
+    [InlineData("GEO_INGEST_SET_MAX_ELEMENTS", "0", "GEO_INGEST_SET_MAX_ELEMENTS")]
+    [InlineData("GEO_INGEST_SET_MAX_ELEMENT_LENGTH", "0", "GEO_INGEST_SET_MAX_ELEMENT_LENGTH")]
     public void InvalidValuesAreReportedByName(string name, string value, string reported)
     {
         var settings = Valid();
